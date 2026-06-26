@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { startTransition, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   Activity,
@@ -78,7 +78,8 @@ export default function MeasurementPage() {
   const versionsQuery = useFloorVersions(floorId);
   const versions = versionsQuery.data ?? [];
   const currentVersion = versions.find((v) => v.is_current) ?? versions[0] ?? null;
-  const sessionsQuery = useFloorMeasurementSessions(floorId);
+  // 10초 polling — 모바일 "정답(참조) 데이터 추가 측정" 으로 새로 생성되는 reference 세션을 감지.
+  const sessionsQuery = useFloorMeasurementSessions(floorId, { refetchInterval: 10_000 });
   const sessions = sessionsQuery.data?.items ?? EMPTY_MEASUREMENT_SESSIONS;
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [selectedSceneVersionId, setSelectedSceneVersionId] = useState<string | null>(null);
@@ -111,6 +112,18 @@ export default function MeasurementPage() {
     if (!viewingSceneVersionId) return [];
     return sessions.filter((s) => s.scene_version_id === viewingSceneVersionId);
   }, [sessions, viewingSceneVersionId]);
+  // "정답(참조) 데이터 추가 측정"으로 만든 reference 세션은 생성 시점상 항상 가장 최근
+  // 세션이 되지만, 보정 평가의 기준(activeSession)이 되어서는 안 된다 — 그 세션의
+  // 포인트는 전부 measurement_purpose='reference'라서 보정용 포인트가 0개가 되어
+  // "No calibration points available" 평가 실패로 이어진다. 같은 scene_version 내에서
+  // reference 가 아닌 가장 최근 세션을 우선 선택하고, 없을 때만 reference 세션을 사용한다.
+  const primarySessionForViewingVersion = useMemo(
+    () =>
+      sessionsForViewingVersion.find((s) => s.measurement_purpose !== 'reference') ??
+      sessionsForViewingVersion[0] ??
+      null,
+    [sessionsForViewingVersion],
+  );
   const selectedSessionBelongsToViewingVersion =
     !!selectedSession &&
     !!viewingSceneVersionId &&
@@ -118,7 +131,7 @@ export default function MeasurementPage() {
   const activeSession =
     selectedSessionBelongsToViewingVersion
       ? selectedSession
-      : sessionsForViewingVersion[0] ?? null;
+      : primarySessionForViewingVersion;
   const activeSceneVersionId = viewingSceneVersionId;
   const [selectedApBssid, setSelectedApBssid] = useState<string | null>(null);
   const versionDetailQuery = useSceneVersion(activeSceneVersionId);
@@ -219,7 +232,7 @@ export default function MeasurementPage() {
     const stillDetected = detectedAps.some(
       (ap) => ap.ap_bssid.toLowerCase() === selectedApBssid.toLowerCase(),
     );
-    if (!stillDetected) setSelectedApBssid(null);
+    if (!stillDetected) startTransition(() => setSelectedApBssid(null));
   }, [detectedAps, selectedApBssid]);
 
   // #81 RSSI 맵 추정 — 탭별로 다른 method 호출 (의미 분리):
@@ -244,8 +257,6 @@ export default function MeasurementPage() {
 
     if (!requestedSessionId && !requestedSceneVersionId) {
       setSelectedSessionId(stored.sessionId);
-      // 세션을 명시적으로 선택한 경우에만 sceneVersionId 복원.
-      // 미선택이면 null 유지 → fallback이 currentVersion (최신 도면) 사용.
       if (stored.sessionId != null) {
         setSelectedSceneVersionId(stored.sceneVersionId);
       }
@@ -283,6 +294,21 @@ export default function MeasurementPage() {
   const hasVersion = versions.length > 0;
   const hasMeasurement = points.length > 0;
 
+  // "정답(참조) 데이터 추가 측정" 은 모바일에서 별도의 새 세션(measurement_purpose='reference')으로
+  // 생성되어 activeSession 과 분리됨 — 같은 도면(floor, sessions 가 이미 floorId 로 필터됨)의
+  // reference 세션을 찾아 보정 평가에 함께 포함시킨다. scene_version 이 같은 세션을 우선하되,
+  // 없으면 같은 floor 의 다른 scene_version 세션이라도 사용한다(좌표계는 같은 도면 기준 공유).
+  const referenceSession = useMemo(() => {
+    const candidates = sessions.filter(
+      (s) => s.measurement_purpose === 'reference' && s.id !== activeSession?.id,
+    );
+    const sameScene = candidates.filter((s) => s.scene_version_id === activeSceneVersionId);
+    const pool = sameScene.length > 0 ? sameScene : candidates;
+    return [...pool].sort((a, b) => (a.created_at < b.created_at ? 1 : -1))[0] ?? null;
+  }, [sessions, activeSceneVersionId, activeSession?.id]);
+  const referencePointsQuery = useMeasurementPoints(referenceSession?.id ?? null, 500);
+  const referencePointsCount = referencePointsQuery.data?.items?.length ?? 0;
+
   // §11 캘리브레이션 — 현재 측정 세션 + 최근 RF Run + 현재 버전을 입력으로 사용.
   // 측정 페이지에 둠: 진단 카드에서 차이를 발견한 직후 보정 가능.
   const evaluateCalibration = useEvaluateCalibrationRun();
@@ -300,8 +326,11 @@ export default function MeasurementPage() {
     !!activeSceneVersionId &&
     hasEnoughMeasurements;
   const evaluationSessionIds = useMemo(() => {
-    return activeSession?.id ? [activeSession.id] : [];
-  }, [activeSession?.id]);
+    const ids: string[] = [];
+    if (activeSession?.id) ids.push(activeSession.id);
+    if (referenceSession?.id && !ids.includes(referenceSession.id)) ids.push(referenceSession.id);
+    return ids;
+  }, [activeSession?.id, referenceSession?.id]);
   const calibrationDisabledReason = !hasMeasurement
     ? '먼저 측정을 진행해주세요.'
     : !hasEnoughMeasurements
@@ -337,14 +366,19 @@ export default function MeasurementPage() {
   };
 
   const lastAutoCalibrationKey = useRef<string | null>(null);
+  // 자동 보정 실패 시 동일 session/run 컨텍스트에서 재시도를 막기 위한 플래그.
+  // activeSession/sceneVersion/rfRun이 바뀌면 아래 effect에서 리셋된다.
+  const autoCalibrationFailed = useRef(false);
   useEffect(() => {
-    setCalibrationEvaluation(null);
+    startTransition(() => setCalibrationEvaluation(null));
     lastAutoCalibrationKey.current = null;
+    autoCalibrationFailed.current = false;
   }, [activeSession?.id, activeSceneVersionId, latestRfRunId]);
 
   useEffect(() => {
     if (mode !== 'both') return;
     if (!canCalibrate || !activeSession || !latestRfRunId || !activeSceneVersionId) return;
+    if (autoCalibrationFailed.current) return;
     const sessionIds = evaluationSessionIds.length > 0 ? evaluationSessionIds : [activeSession.id];
     const key = [
       activeSession.floor_id,
@@ -352,6 +386,7 @@ export default function MeasurementPage() {
       latestRfRunId,
       sessionIds.join(','),
       points.length,
+      referencePointsCount,
       selectedApBssid ?? 'all',
     ].join('|');
     if (lastAutoCalibrationKey.current === key) return;
@@ -361,7 +396,7 @@ export default function MeasurementPage() {
         floor_id: activeSession.floor_id,
         rf_run_id: latestRfRunId,
         scene_version_id: activeSceneVersionId,
-        measurement_session_ids: sessionIds,
+        measurement_session_ids: sessionIds.length > 0 ? sessionIds : [activeSession.id],
         ap_bssid: selectedApBssid,
         method: 'affine_rssi_transfer',
         split: { strategy: 'purpose_or_random', holdout_ratio: 0.3, seed: 42 },
@@ -376,18 +411,23 @@ export default function MeasurementPage() {
         onSuccess: (result) => {
           setCalibrationEvaluation(result);
         },
+        onError: () => {
+          autoCalibrationFailed.current = true;
+        },
       },
     );
+  // evaluateCalibration은 useMutation이 매 render마다 새 객체를 반환하므로 deps에서 제외.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     mode,
     canCalibrate,
     activeSession,
     latestRfRunId,
     activeSceneVersionId,
-    evaluationSessionIds,
     points.length,
+    referencePointsCount,
+    evaluationSessionIds,
     selectedApBssid,
-    evaluateCalibration,
   ]);
 
   const calibratedMainHeatmap = useMemo(() => {
@@ -660,10 +700,10 @@ function parseRfMapBounds(
   bounds: Record<string, unknown> | null | undefined,
 ): { min_x: number; min_y: number; max_x: number; max_y: number } | null {
   if (!bounds) return null;
-  const min_x = Number(bounds.min_x);
-  const min_y = Number(bounds.min_y);
-  const max_x = Number(bounds.max_x);
-  const max_y = Number(bounds.max_y);
+  const min_x = Number(bounds.min_x ?? bounds.x_min);
+  const min_y = Number(bounds.min_y ?? bounds.y_min);
+  const max_x = Number(bounds.max_x ?? bounds.x_max);
+  const max_y = Number(bounds.max_y ?? bounds.y_max);
   if (
     !Number.isFinite(min_x) ||
     !Number.isFinite(min_y) ||
@@ -1497,7 +1537,7 @@ function ActionGuideModal({ open, onClose }: { open: boolean; onClose: () => voi
           <GuideStep n={1} title="공유기 위치 재배치" body="해당 지점과 가까운 위치로 공유기를 옮기거나, 벽·금속 구조물에서 떨어뜨려 보세요. 시뮬레이션 페이지에서 후보 위치를 재생성할 수 있습니다." />
           <GuideStep n={2} title="벽 재질 확인" body="콘크리트·금속 가벽은 전파 흡수가 큽니다. 도면 편집에서 해당 벽의 재질을 실제와 맞게 수정하면 시뮬레이션 정확도가 올라갑니다." />
           <GuideStep n={3} title="채널·대역 점검" body="2.4GHz 대역은 간섭이 심합니다. 발견된 공유기 목록에서 동일 채널이 많이 잡히면 공유기 채널을 변경하거나 5GHz 우선 사용을 검토하세요." />
-          <GuideStep n={4} title="송신 출력 조정" body="공유기 송신 출력이 너무 낮으면 외곽 커버리지가 부족합니다. 시뮬레이션 파라미터의 tx_power_dbm 을 올려 재시뮬레이션 해보세요." />
+          <GuideStep n={4} title="송신 출력 조정" body="공유기 송신 출력이 너무 낮으면 외곽 신호 범위가 부족합니다. 시뮬레이션 파라미터의 tx_power_dbm 을 올려 재시뮬레이션 해보세요." />
         </ol>
         <button
           type="button"

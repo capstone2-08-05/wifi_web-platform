@@ -4,22 +4,20 @@ import type {
   ApRecommendationResponse,
   ApRecommendationResult,
   ApRecommendationRun,
+  CombinePolicy,
+  RecommendationMode,
 } from '@/types/ap-recommendation';
-import type { PhysicalAp, WifiBand } from '@/types/rf';
+import type { PhysicalAp, RfBackend, WifiBand } from '@/types/rf';
 import type { UUID } from '@/types/common';
 import { parseGeometry } from '@/features/editor/geometry-utils';
-import { CANVAS_BLUE } from '@/lib/canvas-scene-colors';
 
-/** AP 추천 순위 — 하늘색 단일 계열 (진→옅, 명도 차이 확대) */
-const RANK1_SKY = '#3B82F6';
-const RANK2_SKY = '#60A5FA';
-const RANK3_SKY = '#BFDBFE';
-const RANK_SKY_MUTED = '#EAF4FF';
-const RANK2_SKY_HOVER = '#3B82F6';
-const RANK3_SKY_HOVER = '#93C5FD';
+const RANK1_COLOR = '#8BDFDD';
+const RANK2_COLOR = '#C47BE4';
+const RANK3_COLOR = '#FF8FB7';
+const RANK4_COLOR = '#67C090';
+const RANK5_COLOR = '#D8D365';
+const RANK_MUTED = '#F8FAFC';
 
-/** primary hover — blue-600, 1위 캔버스 마커 강조용 */
-const CANVAS_BLUE_HOVER = 'oklch(0.546 0.245 262.881)';
 
 /** AP 설치 높이 기본값 — SimulationCanvas DEFAULT_AP_Z_M 과 동일. */
 export const AP_DEFAULT_Z_M = 2.5;
@@ -88,7 +86,7 @@ export function unionMeterBBoxes(bboxes: MeterBBox[]): MeterBBox | null {
   };
 }
 
-export type RecommendationMode = 'add' | 'replace' | 'relocate_all' | 'relocate_selected';
+export type { CombinePolicy, RecommendationMode };
 
 /** POST /ap-recommendation 요청 본문 조립 (백엔드 default 필드는 생략). */
 export function buildApRecommendationPayload(params: {
@@ -101,13 +99,18 @@ export function buildApRecommendationPayload(params: {
   /** Physical AP 구조. 있으면 existing_aps 보다 우선 처리. */
   physicalAps?: PhysicalAp[];
   targetBands?: WifiBand[];
-  combinePolicy?: 'max' | 'prefer_5g_then_2g' | 'weighted';
+  combinePolicy?: CombinePolicy;
+  coverageThresholdDbm?: number;
+  verifyWithSionna?: boolean;
+  verificationTopK?: number;
+  verificationBackend?: RfBackend;
   /** 추천 모드. 기본값: 'add'. */
   recommendationMode?: RecommendationMode;
   /** replace 모드: 교체할 AP ID 목록. */
   replaceTargetApIds?: string[];
   /** relocate_selected 모드: 고정 AP ID 목록. */
   fixedApIds?: string[];
+  movableApIds?: string[];
   /** relocate_selected 모드: 재배치할 AP ID 목록. */
   relocateTargetApIds?: string[];
   /** relocate_all 모드: 새 레이아웃에서 AP 총 개수. */
@@ -151,7 +154,18 @@ export function buildApRecommendationPayload(params: {
     calibration_policy: 'transfer_only',
     candidate_tx_power_dbm: params.txPowerDbm,
     existing_aps: mapToExistingAps(params.existingAps, params.txPowerDbm),
-    ...(params.nAps && params.nAps > 1 ? { n_aps: params.nAps } : {}),
+    recommendation_mode: mode,
+    recommendation_unit: 'physical_ap',
+    target_bands: params.targetBands ?? ['5G'],
+    combine_policy: params.combinePolicy ?? 'prefer_5g_then_2g',
+    coverage_threshold_dbm: params.coverageThresholdDbm ?? -67,
+    weak_zone_threshold_dbm: params.coverageThresholdDbm ?? -67,
+    residual_mode: 'weak',
+    weak_residual_weight: 0.3,
+    verify_with_sionna: params.verifyWithSionna ?? true,
+    verification_top_k: params.verificationTopK ?? 5,
+    verification_backend: params.verificationBackend ?? 'local',
+    n_recommendations: Math.max(params.verificationTopK ?? 5, 5),
     // Physical AP 구조 — 있으면 포함.
     ...(params.physicalAps && params.physicalAps.length > 0
       ? {
@@ -162,9 +176,20 @@ export function buildApRecommendationPayload(params: {
         }
       : {}),
     // 추천 모드.
-    ...(mode !== 'add' ? { recommendation_mode: mode } : {}),
+    ...(mode === 'add'
+      ? {
+          additional_ap_count: Math.max(1, params.nAps ?? 1),
+          n_aps: Math.max(1, params.nAps ?? 1),
+        }
+      : {}),
     ...(mode === 'replace' && params.replaceTargetApIds?.length
-      ? { replace_target_ap_ids: params.replaceTargetApIds }
+      ? {
+          replace_target_ap_id: params.replaceTargetApIds[0],
+          replace_target_ap_ids: params.replaceTargetApIds,
+        }
+      : {}),
+    ...(mode === 'relocate_selected' && params.movableApIds?.length
+      ? { movable_ap_ids: params.movableApIds }
       : {}),
     ...(mode === 'relocate_selected' && params.relocateTargetApIds?.length
       ? { relocate_target_ap_ids: params.relocateTargetApIds }
@@ -209,6 +234,13 @@ export function normalizeRecommendations(
     baseline_improvement_db: item.baseline_improvement_db,
     prediction_points: item.prediction_points ?? [],
     ap_positions: item.ap_positions,
+    recommended_aps: item.recommended_aps,
+    final_aps: item.final_aps,
+    relocation_moves: item.relocation_moves,
+    score_breakdown: item.score_breakdown,
+    verified_score: item.verified_score,
+    verification_status: item.verification_status,
+    verification_job_id: item.verification_job_id,
   }));
 }
 
@@ -372,44 +404,25 @@ export interface RecommendationRankUi {
 }
 
 export function getRecommendationRankUi(rank: number): RecommendationRankUi {
-  switch (rank) {
-    case 1:
-      return {
-        accent: RANK1_SKY,
-        accentMuted: RANK_SKY_MUTED,
-        fill: CANVAS_BLUE,
-        fillHighlighted: CANVAS_BLUE_HOVER,
-        markerLabelFill: '#FFFFFF',
-        badgeClass: 'bg-[#3B82F6] text-white font-bold',
-        cardAccentClass: 'border-l-[#3B82F6]',
-        cardHighlightClass: 'bg-[#EAF4FF]/70',
-        title: '1위 추천 위치',
-      };
-    case 2:
-      return {
-        accent: RANK2_SKY,
-        accentMuted: RANK_SKY_MUTED,
-        fill: RANK2_SKY,
-        fillHighlighted: RANK2_SKY_HOVER,
-        markerLabelFill: '#1E3A8A',
-        badgeClass: 'bg-[#60A5FA] text-[#1E3A8A] font-semibold',
-        cardAccentClass: 'border-l-[#60A5FA]',
-        cardHighlightClass: 'bg-white',
-        title: '2위 추천 위치',
-      };
-    default:
-      return {
-        accent: RANK3_SKY,
-        accentMuted: RANK_SKY_MUTED,
-        fill: RANK3_SKY,
-        fillHighlighted: RANK3_SKY_HOVER,
-        markerLabelFill: '#2563EB',
-        badgeClass: 'bg-[#BFDBFE] text-[#2563EB] font-semibold',
-        cardAccentClass: 'border-l-[#BFDBFE]',
-        cardHighlightClass: 'bg-white',
-        title: `${rank}위 추천 위치`,
-      };
-  }
+  const RANK_MAP: Record<number, { color: string; label: string }> = {
+    1: { color: RANK1_COLOR, label: '#1a6b69' },
+    2: { color: RANK2_COLOR, label: '#7a3418' },
+    3: { color: RANK3_COLOR, label: '#FFFFFF' },
+    4: { color: RANK4_COLOR, label: '#1e6040' },
+    5: { color: RANK5_COLOR, label: '#5a5710' },
+  };
+  const r = RANK_MAP[rank] ?? RANK_MAP[1];
+  return {
+    accent: r.color,
+    accentMuted: RANK_MUTED,
+    fill: r.color,
+    fillHighlighted: r.color,
+    markerLabelFill: r.label,
+    badgeClass: `bg-[${r.color}] text-white font-semibold`,
+    cardAccentClass: `border-l-[${r.color}]`,
+    cardHighlightClass: 'bg-white',
+    title: `${rank}위 추천 위치`,
+  };
 }
 
 function getScoreGapMetrics(

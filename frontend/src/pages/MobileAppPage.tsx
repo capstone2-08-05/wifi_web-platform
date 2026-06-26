@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Ban, CheckCircle2, Loader2, MapPin, Sparkles, Target } from 'lucide-react';
+import { Ban, CheckCircle2, Info, Loader2, MapPin, MousePointer2, Sparkles, Target } from 'lucide-react';
 import type { HttpError } from '@/api/client';
 import { calibrationRunApi } from '@/api/calibration-run';
 import { useAppStore } from '@/stores/app-store';
@@ -9,16 +9,16 @@ import {
   type ApRecommendationSession,
 } from '@/stores/ap-recommendation-store';
 import { useFloorVersions, useSceneVersion } from '@/hooks/use-scene-version';
-import { useCreateRfRun, useFloorRfRuns, useRfMaps, useRfRun } from '@/hooks/use-rf-run';
-import { useInferenceMode } from '@/hooks/use-inference-mode';
+import { useFloorRfRuns, useRfJob, useRfMaps, useRfRun } from '@/hooks/use-rf-run';
 import { useApLayouts, useCreateApLayout } from '@/hooks/use-ap-layouts';
 import { useAssetDownloadUrl } from '@/hooks/use-assets';
 import { useLocalFloorplanImage } from '@/hooks/use-local-floorplan-image';
 import {
   useApRecommendation,
   useApRecommendationRuns,
+  useVerifyApRecommendationCandidate,
 } from '@/hooks/use-ap-recommendation';
-import { useFloorMeasurementSessions } from '@/hooks/use-measurement-session';
+import { useEstimatedCoverage, useFloorMeasurementSessions } from '@/hooks/use-measurement-session';
 import { versionToDraftShape } from '@/features/editor/version-as-draft';
 import { DEFAULT_TX_POWER_DBM } from '@/features/simulation/SimulationCanvas';
 import {
@@ -26,7 +26,10 @@ import {
   apsFromRfRunRequest,
   nextApLayoutName,
 } from '@/features/ap-recommendation/ap-canvas-mappers';
-import { ApRecommendationCanvas } from '@/features/ap-recommendation/ApRecommendationCanvas';
+import {
+  ApRecommendationCanvas,
+  type CanvasExistingAp,
+} from '@/features/ap-recommendation/ApRecommendationCanvas';
 import {
   AP_DEFAULT_Z_M,
   buildApRecommendationPayload,
@@ -37,10 +40,15 @@ import {
   type ApRecommendationAreaType,
   type RecommendationMode,
 } from '@/features/ap-recommendation/recommendation-utils';
-import type { ApRecommendationResult, ApRecommendationRun } from '@/types/ap-recommendation';
+import type {
+  ApRecommendationResponse,
+  ApRecommendationResult,
+  ApRecommendationRun,
+} from '@/types/ap-recommendation';
 import { cn } from '@/lib/utils';
 import type { CalibrationEvaluationResponse } from '@/types/calibration-run';
-import type { RfBackend, RfMap } from '@/types/rf';
+import type { EstimatedCoverage } from '@/types/measurement-session';
+import type { CombinePolicy, PhysicalAp, RfMap, WifiBand } from '@/types/rf';
 
 type PageStatus = 'idle' | 'areaSelected' | 'loading' | 'success' | 'error';
 
@@ -61,6 +69,29 @@ const PROGRESS_STEPS = [
 
 const CARD_BORDER = 'border-[#E5EAF2]';
 
+const COVERAGE_THRESHOLD_OPTIONS = [
+  {
+    value: -55,
+    label: '매우 좋음',
+    description: '화상회의/고화질 스트리밍 여유',
+  },
+  {
+    value: -60,
+    label: '좋음',
+    description: '스트리밍 끊김 적음',
+  },
+  {
+    value: -67,
+    label: '표준',
+    description: '일반 업무/웹 사용 안정',
+  },
+  {
+    value: -72,
+    label: '최소',
+    description: '연결 유지 중심',
+  },
+] as const;
+
 const AREA_TYPE_OPTIONS: Array<{
   type: ApRecommendationAreaType;
   label: string;
@@ -71,14 +102,14 @@ const AREA_TYPE_OPTIONS: Array<{
   {
     type: 'candidate',
     label: '설치 가능 영역',
-    hint: 'AP를 실제로 둘 수 있는 후보 영역입니다.',
+    hint: '공유기를 실제로 둘 수 있는 후보 영역입니다.',
     className: 'border-blue-200 bg-blue-50 text-blue-700',
     icon: MapPin,
   },
   {
     type: 'priority',
     label: '우선 평가 영역',
-    hint: '좌석·작업 공간처럼 Wi-Fi 품질을 중요하게 볼 영역입니다.',
+    hint: 'Wi-Fi 품질을 중요하게 볼 영역입니다.',
     className: 'border-emerald-200 bg-emerald-50 text-emerald-700',
     icon: Target,
   },
@@ -93,7 +124,6 @@ const AREA_TYPE_OPTIONS: Array<{
 
 export default function MobileAppPage() {
   const floorId = useAppStore((s) => s.selectedFloorId);
-  const { mode: inferenceMode } = useInferenceMode();
   const versionsQuery = useFloorVersions(floorId);
   const currentVersion =
     versionsQuery.data?.find((v) => v.is_current) ?? versionsQuery.data?.[0] ?? null;
@@ -134,8 +164,17 @@ export default function MobileAppPage() {
 
   const existingAps = useMemo(() => {
     const layouts = apLayoutsQuery.data ?? [];
-    if (layouts.length > 0) return apLayoutsToCanvas(layouts);
-    return apsFromRfRunRequest(latestRfRun?.request_json as Record<string, unknown> | undefined);
+    const fromRfRun = apsFromRfRunRequest(latestRfRun?.request_json as Record<string, unknown> | undefined);
+    if (layouts.length > 0) {
+      const fromLayouts = apLayoutsToCanvas(layouts);
+      // RF run 스냅샷에서 AP UUID로 radio 정보를 보강 (layouts에는 radios 없음)
+      const rfRunById = new Map(fromRfRun.map((ap) => [ap.id, ap]));
+      return fromLayouts.map((ap) => {
+        const rfAp = rfRunById.get(ap.id);
+        return rfAp?.radios ? { ...ap, radios: rfAp.radios } : ap;
+      });
+    }
+    return fromRfRun;
   }, [apLayoutsQuery.data, latestRfRun?.request_json]);
 
   const patchRecommendationScene = useApRecommendationStore((s) => s.patchScene);
@@ -146,13 +185,31 @@ export default function MobileAppPage() {
   const [selectedRank, setSelectedRank] = useState<number | null>(null);
   const [savedRank, setSavedRank] = useState<number | null>(null);
   const [nAps, setNAps] = useState(1);
+  const [coverageThresholdDbm, setCoverageThresholdDbm] = useState(-67);
   const [recommendationMode, setRecommendationMode] = useState<RecommendationMode>('add');
   const [replaceTargetApIds, setReplaceTargetApIds] = useState<string[]>([]);
   const [relocateTargetApIds, setRelocateTargetApIds] = useState<string[]>([]);
   const [targetTotalAps, setTargetTotalAps] = useState<number | null>(null);
-  const [compareWithMeasurement, setCompareWithMeasurement] = useState(false);
+  const targetBands: WifiBand[] = ['5G'];
+  const combinePolicy: CombinePolicy = 'prefer_5g_then_2g';
+  const verifyWithSionna = false;
+  const physicalAps = useMemo(
+    () => existingAps.map((ap) => canvasApToPhysicalAp(ap, targetBands)),
+    [existingAps, targetBands],
+  );
+  const fixedApIds = useMemo(
+    () =>
+      recommendationMode === 'relocate_selected'
+        ? existingAps
+            .map((ap) => ap.id)
+            .filter((id) => !relocateTargetApIds.includes(id))
+        : [],
+    [existingAps, relocateTargetApIds, recommendationMode],
+  );
   const [verificationRunId, setVerificationRunId] = useState<string | null>(null);
+  const [verificationJobId, setVerificationJobId] = useState<string | null>(null);
   const [verificationRank, setVerificationRank] = useState<number | null>(null);
+  const [calibrationWarning, setCalibrationWarning] = useState<string | null>(null);
   const [recommendationUpdatedAt, setRecommendationUpdatedAt] = useState<string | null>(null);
   const [pageError, setPageError] = useState<string | null>(null);
   const [showSimComparison, setShowSimComparison] = useState(false);
@@ -160,9 +217,10 @@ export default function MobileAppPage() {
 
   const recommendMutation = useApRecommendation();
   const recommendationRunsQuery = useApRecommendationRuns(sceneVersionId, 10);
+  const verifyCandidateMutation = useVerifyApRecommendationCandidate();
   const createLayout = useCreateApLayout();
-  const createVerificationRun = useCreateRfRun(floorId, { page_size: 5 });
   const verificationPoll = useRfRun(verificationRunId);
+  const verificationJobPoll = useRfJob(verificationJobId);
   const verificationMapsQuery = useRfMaps(verificationRunId, verificationPoll.isSucceeded);
   const baselineRunDetail = useRfRun(latestRfRunId);
   const measurementSessionsQuery = useFloorMeasurementSessions(floorId);
@@ -204,6 +262,11 @@ export default function MobileAppPage() {
     if (comparisonSession?.id) ids.add(comparisonSession.id);
     return [...ids];
   }, [comparisonSession?.id, measurementSessionsQuery.data, sceneVersionId]);
+  const estimatedIntegratedCoverageQuery = useEstimatedCoverage(comparisonSession?.id ?? null, {
+    method: 'residual_kriging',
+    apBssid: comparisonApBssid,
+    coverageThresholdDbm,
+  });
   const calibrationComparisonQuery = useQuery({
     queryKey: [
       'ap-recommendation-calibration-comparison',
@@ -273,8 +336,12 @@ export default function MobileAppPage() {
     staleTime: 5 * 60_000,
   });
   const measurementCoverageMetrics = useMemo(
-    () => computeGridCoverageMetrics(calibrationComparisonQuery.data),
-    [calibrationComparisonQuery.data],
+    () => computeGridCoverageMetrics(calibrationComparisonQuery.data, coverageThresholdDbm),
+    [calibrationComparisonQuery.data, coverageThresholdDbm],
+  );
+  const estimatedIntegratedCoverageMetrics = useMemo(
+    () => estimatedCoverageToMetrics(estimatedIntegratedCoverageQuery.data, coverageThresholdDbm),
+    [estimatedIntegratedCoverageQuery.data, coverageThresholdDbm],
   );
   const measurementHeatmap = useMemo(() => {
     const evaluation = calibrationComparisonQuery.data;
@@ -290,6 +357,32 @@ export default function MobileAppPage() {
       source: 'measurement' as const,
     };
   }, [calibrationComparisonQuery.data]);
+  const estimatedIntegratedHeatmap = useMemo(() => {
+    const coverage = estimatedIntegratedCoverageQuery.data;
+    if (!coverage?.heatmap_url) return null;
+    return {
+      url: coverage.heatmap_url,
+      bounds: coverage.bounds,
+      rssiRange: {
+        min: coverage.rssi_range.min,
+        max: coverage.rssi_range.max,
+      },
+      source: 'measurement' as const,
+    };
+  }, [estimatedIntegratedCoverageQuery.data]);
+  const baselineHeatmap = useMemo(
+    () =>
+      extractRadioMapHeatmap(baselineRunDetail.rfRun?.metrics_json) ??
+      extractRadioMapHeatmap(latestRfRun?.metrics_json),
+    [baselineRunDetail.rfRun?.metrics_json, latestRfRun?.metrics_json],
+  );
+  const baselineCoverageMetrics = useMemo(
+    () => computeGridCoverageMetricsFromValues(baselineHeatmap?.valuesDbm, coverageThresholdDbm),
+    [baselineHeatmap, coverageThresholdDbm],
+  );
+  const integratedCoverageMetrics =
+    measurementCoverageMetrics ?? estimatedIntegratedCoverageMetrics ?? baselineCoverageMetrics;
+  const integratedHeatmap = measurementHeatmap ?? estimatedIntegratedHeatmap ?? baselineHeatmap;
   const verificationCalibratedHeatmap = useMemo(() => {
     const evaluation = verificationCalibrationQuery.data;
     const map = evaluation?.maps.calibrated;
@@ -309,40 +402,44 @@ export default function MobileAppPage() {
     [recommendations, selectedRank],
   );
   const verificationHeatmap = useMemo(() => {
-    const fromRun = extractRadioMapHeatmap(verificationPoll.rfRun?.metrics_json);
+    const fromRun = extractRadioMapHeatmap(verificationPoll.rfRun?.metrics_json, { calibrated: true });
     if (fromRun) return fromRun;
+    const fromJob = extractJobResultHeatmap(verificationJobPoll.rfJob?.result);
+    if (fromJob) return fromJob;
     const maps = verificationMapsQuery.data ?? [];
     const map = maps.find((item) => item.map_type === 'heatmap') ?? maps[0] ?? null;
     return extractRfMapHeatmap(map);
-  }, [verificationPoll.rfRun?.metrics_json, verificationMapsQuery.data]);
+  }, [verificationPoll.rfRun?.metrics_json, verificationJobPoll.rfJob?.result, verificationMapsQuery.data]);
   const verificationCoverageMetrics = useMemo(
-    () => computeGridCoverageMetricsFromValues(verificationHeatmap?.valuesDbm),
-    [verificationHeatmap],
+    () => computeGridCoverageMetricsFromValues(verificationHeatmap?.valuesDbm, coverageThresholdDbm),
+    [verificationHeatmap, coverageThresholdDbm],
   );
   const verificationCalibratedCoverageMetrics = useMemo(
-    () => computeGridCoverageMetrics(verificationCalibrationQuery.data),
-    [verificationCalibrationQuery.data],
-  );
-  const comparisonHeatmap = verificationCalibratedHeatmap ?? verificationHeatmap ?? measurementHeatmap;
-  const showComparisonHeatmap = compareWithMeasurement && !!comparisonHeatmap;
-
-  const baselineHeatmap = useMemo(
-    () =>
-      extractRadioMapHeatmap(baselineRunDetail.rfRun?.metrics_json) ??
-      extractRadioMapHeatmap(latestRfRun?.metrics_json),
-    [baselineRunDetail.rfRun?.metrics_json, latestRfRun?.metrics_json],
-  );
-  const baselineCoverageMetrics = useMemo(
-    () => computeGridCoverageMetricsFromValues(baselineHeatmap?.valuesDbm),
-    [baselineHeatmap],
+    () => computeGridCoverageMetrics(verificationCalibrationQuery.data, coverageThresholdDbm),
+    [verificationCalibrationQuery.data, coverageThresholdDbm],
   );
   const verificationMatchesSelection =
     selectedRecommendation != null && verificationRank === selectedRecommendation.rank;
-
-  const canvasHeatmap = showSimComparison && verificationMatchesSelection
-    ? (simComparisonTab === 'baseline' ? baselineHeatmap : (verificationCalibratedHeatmap ?? verificationHeatmap))
-    : showComparisonHeatmap ? comparisonHeatmap : null;
-  const useComparisonMode = (showSimComparison && verificationMatchesSelection) || showComparisonHeatmap;
+  const useComparisonMode = showSimComparison && verificationMatchesSelection;
+  const recommendedComparisonHeatmap = verificationCalibratedHeatmap ?? verificationHeatmap;
+  const recommendedCoverageForComparison =
+    verificationCalibratedCoverageMetrics ??
+    verificationCoverageMetrics ??
+    extractRunCoverageMetrics(verificationPoll.rfRun?.metrics_json, coverageThresholdDbm) ??
+    recommendationCoverageMetrics(selectedRecommendation, coverageThresholdDbm);
+  const integratedCoverageForComparison =
+    integratedCoverageMetrics ??
+    extractRunCoverageMetrics(baselineRunDetail.rfRun?.metrics_json, coverageThresholdDbm) ??
+    extractRunCoverageMetrics(latestRfRun?.metrics_json, coverageThresholdDbm);
+  const canvasHeatmapMode: 'prediction' | 'measurement' =
+    useComparisonMode && (simComparisonTab === 'baseline' || !!recommendedComparisonHeatmap)
+      ? 'measurement'
+      : 'prediction';
+  const canvasHeatmap = !useComparisonMode
+    ? null
+    : simComparisonTab === 'baseline'
+      ? integratedHeatmap
+      : recommendedComparisonHeatmap;
 
   const persistRecommendationSession = (patch: Partial<ApRecommendationSession>) => {
     if (!sceneVersionId) return;
@@ -364,8 +461,8 @@ export default function MobileAppPage() {
       setRecommendations([]);
       setSelectedRank(null);
       setSavedRank(null);
-      setCompareWithMeasurement(false);
       setVerificationRunId(null);
+      setVerificationJobId(null);
       setVerificationRank(null);
       setRecommendationUpdatedAt(null);
       return;
@@ -377,8 +474,8 @@ export default function MobileAppPage() {
       setRecommendations([]);
       setSelectedRank(null);
       setSavedRank(null);
-      setCompareWithMeasurement(false);
       setVerificationRunId(null);
+      setVerificationJobId(null);
       setVerificationRank(null);
       setRecommendationUpdatedAt(null);
       return;
@@ -390,7 +487,6 @@ export default function MobileAppPage() {
     setRecommendations(storedRecommendations);
     setSelectedRank(stored.selectedRank ?? storedRecommendations[0]?.rank ?? null);
     setSavedRank(stored.savedRank);
-    setCompareWithMeasurement(stored.compareWithMeasurement);
     setRecommendationUpdatedAt(stored.updatedAt);
   }, [sceneVersionId]);
 
@@ -404,7 +500,6 @@ export default function MobileAppPage() {
     setRecommendations(runRecommendations);
     setSelectedRank(runRecommendations[0]?.rank ?? null);
     setSavedRank(null);
-    setCompareWithMeasurement(false);
     setRecommendationUpdatedAt(latestRun.created_at);
     setPageError(null);
     if (sceneVersionId) {
@@ -414,7 +509,6 @@ export default function MobileAppPage() {
         recommendations: runRecommendations,
         selectedRank: runRecommendations[0]?.rank ?? null,
         savedRank: null,
-        compareWithMeasurement: false,
         updatedAt: latestRun.created_at,
       });
     }
@@ -447,8 +541,8 @@ export default function MobileAppPage() {
     setRecommendations([]);
     setSelectedRank(null);
     setSavedRank(null);
-    setCompareWithMeasurement(false);
     setVerificationRunId(null);
+    setVerificationJobId(null);
     setVerificationRank(null);
     if (sceneVersionId && validAreas.length > 0) {
       persistRecommendationSession({
@@ -456,7 +550,6 @@ export default function MobileAppPage() {
         recommendations: [],
         selectedRank: null,
         savedRank: null,
-        compareWithMeasurement: false,
       });
     } else if (sceneVersionId) {
       clearRecommendationScene(sceneVersionId);
@@ -464,6 +557,46 @@ export default function MobileAppPage() {
     }
     setPageError(null);
     recommendMutation.reset();
+  };
+
+  const handleResetRecommendation = () => {
+    setRecommendations([]);
+    setSelectedRank(null);
+    setSavedRank(null);
+    setVerificationRunId(null);
+    setVerificationJobId(null);
+    setVerificationRank(null);
+    setShowSimComparison(false);
+    setCalibrationWarning(null);
+    setPageError(null);
+    recommendMutation.reset();
+    if (sceneVersionId) {
+      patchRecommendationScene(sceneVersionId, {
+        areas: selectedAreas,
+        recommendations: [],
+        selectedRank: null,
+        savedRank: null,
+      });
+      setRecommendationUpdatedAt(new Date().toISOString());
+    }
+  };
+
+  const handleResetAllRecommendation = () => {
+    setSelectedAreas([]);
+    setRecommendations([]);
+    setSelectedRank(null);
+    setSavedRank(null);
+    setVerificationRunId(null);
+    setVerificationJobId(null);
+    setVerificationRank(null);
+    setShowSimComparison(false);
+    setCalibrationWarning(null);
+    setPageError(null);
+    recommendMutation.reset();
+    if (sceneVersionId) {
+      clearRecommendationScene(sceneVersionId);
+      setRecommendationUpdatedAt(null);
+    }
   };
 
   const handleRecommend = () => {
@@ -478,16 +611,35 @@ export default function MobileAppPage() {
       return;
     }
 
+    if (modeValidationError) {
+      setPageError(modeValidationError);
+      return;
+    }
+
     const payload = buildApRecommendationPayload({
       sceneVersionId,
       areas: validAreas,
       existingAps,
+      physicalAps,
       txPowerDbm: DEFAULT_TX_POWER_DBM,
       nAps,
+      targetBands,
+      combinePolicy,
+      coverageThresholdDbm,
+      verifyWithSionna,
+      // 후보 검증 시뮬레이션은 시뮬레이션 페이지와 동일하게 배포된 ai_api(Sionna RT)를
+      // 직접 호출하는 'local' 백엔드 경로를 사용. 'sagemaker'는 아직 배포된 엔드포인트가
+      // 없어 InvokeEndpointAsync ValidationError로 즉시 실패한다.
+      verificationBackend: 'local',
       recommendationMode,
       replaceTargetApIds: recommendationMode === 'replace' ? replaceTargetApIds : undefined,
+      fixedApIds: recommendationMode === 'relocate_selected' ? fixedApIds : undefined,
+      movableApIds: recommendationMode === 'relocate_selected' ? relocateTargetApIds : undefined,
       relocateTargetApIds: recommendationMode === 'relocate_selected' ? relocateTargetApIds : undefined,
-      targetTotalAps: recommendationMode === 'relocate_all' ? (targetTotalAps ?? undefined) : undefined,
+      targetTotalAps:
+        recommendationMode === 'relocate_all'
+          ? (targetTotalAps ?? Math.max(existingAps.length, 2))
+          : undefined,
     });
 
     if (import.meta.env.DEV) {
@@ -497,26 +649,24 @@ export default function MobileAppPage() {
     setPageError(null);
     setSavedRank(null);
     setVerificationRunId(null);
+    setVerificationJobId(null);
     setVerificationRank(null);
+    setCalibrationWarning(null);
+    setShowSimComparison(false);
     persistRecommendationSession({
       areas: validAreas,
       savedRank: null,
-      compareWithMeasurement: false,
     });
     recommendMutation.mutate(payload, {
       onSuccess: (data) => {
         const normalized = normalizeRecommendations(data);
         setRecommendations(normalized);
         setSelectedRank(normalized[0]?.rank ?? null);
-        setCompareWithMeasurement(false);
-        setVerificationRunId(null);
-        setVerificationRank(null);
         persistRecommendationSession({
           areas: validAreas,
           recommendations: normalized,
           selectedRank: normalized[0]?.rank ?? null,
           savedRank: null,
-          compareWithMeasurement: false,
         });
         if (import.meta.env.DEV) {
           console.debug('[AP Recommendation] response:', data, 'normalized:', normalized);
@@ -529,18 +679,54 @@ export default function MobileAppPage() {
     });
   };
 
-  const handleSelectRecommendation = (rec: ApRecommendationResult) => {
+  const handleSelectRecommendation = async (rec: ApRecommendationResult) => {
     if (!latestRfRunId) {
       setPageError('와이파이 위치를 저장하려면 먼저 시뮬레이션을 실행해 주세요.');
       return;
     }
 
     setSelectedRank(rec.rank);
+    setVerificationRunId(null);
+    setVerificationJobId(null);
+    setVerificationRank(null);
+    setShowSimComparison(false);
+    setCalibrationWarning(null);
     setPageError(null);
     persistRecommendationSession({ selectedRank: rec.rank });
 
-    const apName = nextApLayoutName(apLayoutsQuery.data ?? [], existingAps);
+    if (rec.final_aps && rec.final_aps.length > 0) {
+      // relocate_all / relocate_selected: final_aps의 모든 공유기를 한 번에 저장
+      const baseLayouts = apLayoutsQuery.data ?? [];
+      const fakePrevious: { ap_name: string }[] = [...baseLayouts];
+      const entries = rec.final_aps.map((ap) => {
+        const apName = ap.name ?? nextApLayoutName(fakePrevious, existingAps);
+        fakePrevious.push({ ap_name: apName });
+        return { ap, apName };
+      });
+      try {
+        await Promise.all(
+          entries.map(({ ap, apName }) =>
+            createLayout.mutateAsync({
+              rf_run_id: latestRfRunId,
+              ap_name: apName,
+              point_geom: { type: 'Point', coordinates: [ap.x, ap.y] },
+              z_m: ap.z ?? AP_DEFAULT_Z_M,
+              power_dbm: DEFAULT_TX_POWER_DBM,
+            }),
+          ),
+        );
+        setSavedRank(rec.rank);
+        persistRecommendationSession({ selectedRank: rec.rank, savedRank: rec.rank });
+      } catch (err) {
+        const e = err as HttpError | null;
+        setPageError(e?.message ?? '와이파이 위치 저장에 실패했습니다.');
+        setSelectedRank(null);
+        persistRecommendationSession({ selectedRank: null });
+      }
+      return;
+    }
 
+    const apName = nextApLayoutName(apLayoutsQuery.data ?? [], existingAps);
     createLayout.mutate(
       {
         rf_run_id: latestRfRunId,
@@ -569,89 +755,54 @@ export default function MobileAppPage() {
 
   const handlePreviewRecommendation = (rec: ApRecommendationResult) => {
     setSelectedRank(rec.rank);
-    setCompareWithMeasurement(false);
+    setVerificationRunId(null);
+    setVerificationJobId(null);
+    setVerificationRank(null);
+    setShowSimComparison(false);
+    setCalibrationWarning(null);
     setPageError(null);
-    persistRecommendationSession({
-      selectedRank: rec.rank,
-      compareWithMeasurement: false,
-    });
+    persistRecommendationSession({ selectedRank: rec.rank });
   };
 
-  const handleToggleComparison = () => {
-    const next = !compareWithMeasurement;
-    setCompareWithMeasurement(next);
-    persistRecommendationSession({ compareWithMeasurement: next });
-  };
-
-  const handleVerifyRecommendation = () => {
-    if (!sceneVersionId || !selectedRecommendation) {
-      setPageError('Sionna 검증할 추천 위치가 없습니다.');
-      return;
-    }
-
-    const selected = selectedRecommendation;
-
-    // 선택된 순위의 모든 AP 위치만 검증에 사용.
-    // 모드/고정AP 분기 없이 추천 배치 자체의 커버리지를 측정.
-    const positions =
-      selected.ap_positions && selected.ap_positions.length > 0
-        ? selected.ap_positions.map((p) => ({ x: p.x, y: p.y }))
-        : [{ x: selected.recommended_x, y: selected.recommended_y }];
-
-    const originalAccessPoints = positions.map((p, i) => ({
-      id: `recommended_${i + 1}`,
-      label: `추천${selected.rank} AP${i + 1}`,
-      x_m: p.x,
-      y_m: p.y,
-      z_m: AP_DEFAULT_Z_M,
-    }));
-    const accessPoints = originalAccessPoints.map((ap) => ({
-      id: ap.id,
-      x_m: ap.x_m,
-      y_m: ap.y_m,
-      z_m: ap.z_m,
-    }));
+  const handleVerifySelectedCandidate = () => {
+    const runId = recommendMutation.data?.run_id;
+    if (!runId || !selectedRecommendation) return;
 
     setPageError(null);
-    createVerificationRun.mutate(
-      {
-        scene_version_id: sceneVersionId,
-        run_type: 'ap_recommendation_verify',
-        access_points: accessPoints,
-        simulation: {
-          tx_power_dbm: DEFAULT_TX_POWER_DBM,
-        },
-        metadata: {
-          source: 'ap_recommendation_verification',
-          recommendation_rank: selected.rank,
-          recommendation_score: selected.score,
-          recommendation_mode: recommendMutation.data?.recommendation_mode ?? null,
-          baseline_rf_run_id: latestRfRunId,
-          comparison_measurement_session_ids: comparisonEvaluationSessionIds,
-          comparison_ap_bssid: comparisonApBssid,
-          original_access_points: originalAccessPoints,
-        },
-        apply_calibration: true,
-        backend: inferenceMode as RfBackend,
-      },
+    setCalibrationWarning(null);
+    verifyCandidateMutation.mutate(
+      { runId, body: { candidate_rank: selectedRecommendation.rank } },
       {
         onSuccess: (data) => {
-          setVerificationRunId(data.id);
-          setVerificationRank(selected.rank);
-          setCompareWithMeasurement(true);
-          persistRecommendationSession({ compareWithMeasurement: true });
+          setVerificationRunId(data.rf_run_id);
+          setVerificationJobId(data.rf_job_id);
+          setVerificationRank(data.candidate_rank);
+          setCalibrationWarning(data.calibration.warning ?? null);
+          setShowSimComparison(true);
+          setSimComparisonTab('verification');
         },
         onError: (err) => {
           const e = err as HttpError | null;
-          setPageError(e?.message ?? 'Sionna 검증 실행에 실패했습니다.');
+          setPageError(e?.message ?? '비교 정보를 불러오는데 실패했습니다.');
         },
       },
     );
   };
 
+  const modeValidationError = getRecommendationModeError({
+    mode: recommendationMode,
+    existingApIds: existingAps.map((ap) => ap.id),
+    additionalApCount: nAps,
+    replaceTargetApIds,
+    relocateTargetApIds,
+    targetTotalAps,
+    targetBands,
+  });
+
   const canRecommend =
     !!sceneVersionId &&
     validRecommendationAreas(selectedAreas).some((area) => area.type === 'candidate') &&
+    !modeValidationError &&
     !recommendMutation.isPending;
 
   const sceneLoading =
@@ -659,30 +810,157 @@ export default function MobileAppPage() {
     versionDetailQuery.isLoading ||
     (floorId != null && !sceneVersionId && !versionsQuery.isError);
 
-  const statusHint = getStatusHint(pageStatus, pageError, savedRank);
+  const hasCandidateArea = validRecommendationAreas(selectedAreas).some((a) => a.type === 'candidate');
+  const statusHint = hasCandidateArea
+    ? getStatusHint(pageStatus, pageError, savedRank)
+    : getStatusHint('idle', null, null);
 
   return (
     <div className="flex h-full flex-col overflow-auto bg-[#F8FAFC]">
-      {/* 본문 헤더 — Figma: 제목 + 설명 + 우측 CTA */}
-      <header className="shrink-0 px-6 pb-4 pt-6 lg:px-8">
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-          <div className="min-w-0">
-            <h1 className="text-2xl font-bold tracking-tight text-foreground">
-              와이파이 설치 위치 추천
-            </h1>
-            <p className="mt-1.5 text-sm text-muted-foreground">
-              설치 가능 영역과 우선 평가 영역을 표시하면 좋은 설치 위치를 추천합니다.
-            </p>
+      {/* 본문 — lg: 캔버스(좌) + 추천 패널(우), md↓ 단일 컬럼 */}
+      <div className="grid min-h-full grid-cols-1 gap-4 px-6 pb-8 pt-4 lg:grid-cols-[minmax(0,1fr)_400px] lg:gap-5 lg:px-8 lg:pt-6">
+        {/* 좌측: 제목 + 안내 + 캔버스 + 진행 단계 */}
+        <div className="flex min-h-0 flex-col gap-4">
+          <div>
+            <h1 className="text-2xl font-bold tracking-tight text-foreground">공유기 위치 추천</h1>
+            <p className="mt-1 text-sm text-muted-foreground">설치 가능 영역과 우선 평가 영역을 표시하면 신호가 잘 닿는 공유기 위치를 추천합니다.</p>
           </div>
-          <div className="flex shrink-0 flex-col items-stretch gap-1.5 sm:items-end">
-            {/* 추천 모드 */}
-            <div className="flex items-center gap-2 sm:justify-end">
-              <span className="text-[12px] text-slate-500">추천 모드</span>
+          {sceneVersionId && statusHint && pageStatus !== 'loading' && (
+            <div
+              key={pageStatus}
+              style={{ animation: 'hint-enter 1.5s cubic-bezier(0.16, 1, 0.3, 1) both' }}
+              className={cn(
+                'flex items-start gap-3 rounded-lg border px-4 py-3',
+                statusHint.variant === 'success' && 'border-emerald-200 bg-emerald-50/60',
+                statusHint.variant === 'error' && 'border-red-200 bg-red-50/60',
+                statusHint.variant === 'info' && 'border-blue-200 bg-blue-50/50',
+              )}
+            >
+              <div className="mt-0.5 shrink-0">
+                {statusHint.variant === 'info' && pageStatus === 'idle'
+                  ? <MousePointer2 className="h-4 w-4 text-blue-500" />
+                  : statusHint.variant === 'success'
+                    ? <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+                    : statusHint.variant === 'error'
+                      ? <Ban className="h-4 w-4 text-red-500" />
+                      : <Info className="h-4 w-4 text-blue-500" />
+                }
+              </div>
+              <div className="min-w-0">
+                <p className={cn(
+                  'text-xs font-semibold',
+                  statusHint.variant === 'success' && 'text-emerald-700',
+                  statusHint.variant === 'error' && 'text-red-700',
+                  statusHint.variant === 'info' && 'text-blue-700',
+                )}>
+                  {statusHint.title}
+                </p>
+                {statusHint.desc && (
+                  <p className="mt-0.5 text-xs text-muted-foreground">{statusHint.desc}</p>
+                )}
+              </div>
+            </div>
+          )}
+
+          <div
+            className={cn(
+              'relative flex min-h-[min(72vh,46rem)] flex-1 flex-col overflow-hidden rounded-2xl bg-white shadow-sm lg:min-h-[min(78vh,54rem)]',
+              CARD_BORDER,
+              'border',
+            )}
+          >
+            {!floorId ? (
+              <EmptyState message="층을 선택해 주세요." />
+            ) : sceneLoading ? (
+              <div className="flex h-full min-h-[320px] items-center justify-center gap-2 text-sm text-muted-foreground">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                도면 불러오는 중…
+              </div>
+            ) : !sceneVersionId ? (
+              <EmptyState message="도면 정보를 불러올 수 없습니다." />
+            ) : (
+              <>
+                {useComparisonMode && (
+                  <div className="absolute left-1/2 top-2 z-10 flex -translate-x-1/2 overflow-hidden rounded-lg border border-[#D8E3F0] bg-white shadow-sm">
+                    <button
+                      type="button"
+                      onClick={() => setSimComparisonTab('baseline')}
+                      className={cn(
+                        'px-4 py-1.5 text-xs font-semibold transition-colors',
+                        simComparisonTab === 'baseline'
+                          ? 'bg-slate-700 text-white'
+                          : 'text-slate-500 hover:bg-muted/60',
+                      )}
+                    >
+                      현재 위치
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSimComparisonTab('verification')}
+                      className={cn(
+                        'px-4 py-1.5 text-xs font-semibold transition-colors',
+                        simComparisonTab === 'verification'
+                          ? 'bg-blue-600 text-white'
+                          : 'text-slate-500 hover:bg-muted/60',
+                      )}
+                    >
+                      추천 위치
+                    </button>
+                  </div>
+                )}
+                <ApRecommendationCanvas
+                  sceneVersion={versionDetail}
+                  backgroundImageUrl={backgroundImageUrl}
+                  existingAps={existingAps}
+                  selectedAreas={selectedAreas}
+                  activeAreaType={activeAreaType}
+                  onAreasChange={handleAreasChange}
+                  recommendations={savedRank != null ? recommendations.filter((r) => r.rank === savedRank) : recommendations}
+                  recommendationMode={recommendationMode}
+                  selectedReplacementIds={replaceTargetApIds}
+                  movableApIds={relocateTargetApIds}
+                  selectedRecommendationRank={selectedRank}
+                  heatmapMode={canvasHeatmapMode}
+                  measurementHeatmap={canvasHeatmap}
+                  disabled={recommendMutation.isPending || createLayout.isPending}
+                />
+              </>
+            )}
+          </div>
+
+          {/* 진행 단계 카드 — 캔버스 아래 */}
+          <div
+            className={cn(
+              'shrink-0 rounded-2xl bg-white px-6 py-5 shadow-sm mb-6',
+              CARD_BORDER,
+              'border',
+            )}
+          >
+            <AreaControls
+              activeAreaType={activeAreaType}
+              areas={selectedAreas}
+              onTypeChange={setActiveAreaType}
+              onRemoveArea={(id) =>
+                handleAreasChange(selectedAreas.filter((area) => area.id !== id))
+              }
+            />
+            <div className="mt-5 border-t border-[#E5EAF2] pt-5">
+              <ProgressStepper activeStep={activeStep} pageStatus={pageStatus} />
+            </div>
+          </div>
+          <div className="h-1.5 shrink-0" />
+        </div>
+
+        {/* 우측: 컨트롤 + 추천 결과 패널 */}
+        <div className="flex flex-col gap-4">
+          <div className={cn('flex shrink-0 flex-col items-stretch gap-3 rounded-2xl border bg-white px-5 py-5 shadow-sm', CARD_BORDER)}>
+            <div className="flex items-center gap-2">
+              <span className="text-[12px] text-slate-500">추천 방식</span>
               <div className="inline-flex items-center rounded-lg bg-slate-100 p-0.5">
                 {(
                   [
-                    { value: 'add', label: '추가' },
-                    { value: 'replace', label: '교체' },
+                    { value: 'add', label: '공유기 추가' },
+                    { value: 'replace', label: '공유기 교체' },
                     { value: 'relocate_all', label: '전체 재배치' },
                     { value: 'relocate_selected', label: '선택 재배치' },
                   ] as const
@@ -703,11 +981,10 @@ export default function MobileAppPage() {
                 ))}
               </div>
             </div>
-
-            {/* 모드별 부가 입력 */}
+            <RecommendationAdvancedControls />
             {recommendationMode === 'replace' && (
-              <div className="flex items-center gap-2 sm:justify-end">
-                <span className="text-[12px] text-slate-500">교체할 AP</span>
+              <div className="flex items-center gap-2">
+                <span className="text-[12px] text-slate-500">교체할 공유기</span>
                 <select
                   multiple
                   value={replaceTargetApIds}
@@ -719,17 +996,14 @@ export default function MobileAppPage() {
                   className="h-20 min-w-[120px] rounded border border-slate-200 bg-white px-1.5 py-1 text-[11px] text-slate-800 focus:border-blue-300 focus:outline-none"
                 >
                   {existingAps.map((ap) => (
-                    <option key={ap.id} value={ap.id}>
-                      {ap.id}
-                    </option>
+                    <option key={ap.id} value={ap.id}>{ap.id}</option>
                   ))}
                 </select>
               </div>
             )}
-
             {recommendationMode === 'relocate_selected' && (
-              <div className="flex items-center gap-2 sm:justify-end">
-                <span className="text-[12px] text-slate-500">재배치할 AP</span>
+              <div className="flex items-center gap-2">
+                <span className="text-[12px] text-slate-500">재배치할 공유기</span>
                 <select
                   multiple
                   value={relocateTargetApIds}
@@ -741,17 +1015,14 @@ export default function MobileAppPage() {
                   className="h-20 min-w-[120px] rounded border border-slate-200 bg-white px-1.5 py-1 text-[11px] text-slate-800 focus:border-blue-300 focus:outline-none"
                 >
                   {existingAps.map((ap) => (
-                    <option key={ap.id} value={ap.id}>
-                      {ap.id}
-                    </option>
+                    <option key={ap.id} value={ap.id}>{ap.id}</option>
                   ))}
                 </select>
               </div>
             )}
-
             {recommendationMode === 'relocate_all' && (
-              <div className="flex items-center gap-2 sm:justify-end">
-                <span className="text-[12px] text-slate-500">새 AP 총 개수</span>
+              <div className="flex items-center gap-2">
+                <span className="text-[12px] text-slate-500">최종 공유기 수</span>
                 <div className="flex gap-1">
                   {[1, 2, 3, 4, 5].map((n) => (
                     <button
@@ -771,36 +1042,76 @@ export default function MobileAppPage() {
                 </div>
               </div>
             )}
-
-            {/* add / replace 모드에서는 설치 개수 선택 유지 */}
             {(recommendationMode === 'add' || recommendationMode === 'replace') && (
-            <div className="flex items-center gap-2 sm:justify-end">
-              <span className="text-[12px] text-slate-500">설치할 공유기 수</span>
-              <div className="flex gap-1">
-                {[1, 2, 3, 4, 5].map((n) => (
-                  <button
-                    key={n}
-                    type="button"
-                    onClick={() => setNAps(n)}
-                    className={cn(
-                      'h-7 w-7 rounded-md text-[12px] font-semibold transition-colors',
-                      nAps === n
-                        ? 'bg-blue-600 text-white'
-                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200',
-                    )}
-                  >
-                    {n}
-                  </button>
-                ))}
+              <div className="flex items-center gap-2">
+                <span className="text-[12px] text-slate-500">설치할 공유기 수</span>
+                <div className="flex gap-1">
+                  {[1, 2, 3, 4, 5].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => setNAps(n)}
+                      className={cn(
+                        'h-7 w-7 rounded-md text-[12px] font-semibold transition-colors',
+                        nAps === n
+                          ? 'bg-blue-600 text-white'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200',
+                      )}
+                    >
+                      {n}
+                    </button>
+                  ))}
+                </div>
               </div>
+            )}
+            <div className="grid grid-cols-2 gap-1.5">
+              {COVERAGE_THRESHOLD_OPTIONS.map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  onClick={() => setCoverageThresholdDbm(option.value)}
+                  className={cn(
+                    'min-h-[54px] rounded-lg border px-2 py-1.5 text-left transition-colors',
+                    coverageThresholdDbm === option.value
+                      ? 'border-blue-500 bg-blue-50 text-blue-800'
+                      : 'border-[#D8E3F0] bg-white text-slate-600 hover:bg-muted/60',
+                  )}
+                >
+                  <span className="block text-[12px] font-bold">
+                    {option.value} dBm · {option.label}
+                  </span>
+                  <span className="mt-0.5 block text-[10px] leading-snug text-slate-500">
+                    {option.description}
+                  </span>
+                </button>
+              ))}
             </div>
+            {recommendations.length > 0 && (
+              <button
+                type="button"
+                onClick={handleResetRecommendation}
+                disabled={recommendMutation.isPending}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-[#D8E3F0] bg-white px-5 py-2.5 text-sm font-semibold text-slate-600 transition-colors hover:bg-muted/60 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                다시하기
+              </button>
+            )}
+            {recommendations.length > 0 && (
+              <button
+                type="button"
+                onClick={handleResetAllRecommendation}
+                disabled={recommendMutation.isPending}
+                className="inline-flex w-full items-center justify-center rounded-lg border border-rose-200 bg-white px-5 py-2.5 text-sm font-semibold text-rose-600 transition-colors hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                선택 영역까지 초기화
+              </button>
             )}
             <button
               type="button"
               onClick={handleRecommend}
               disabled={!canRecommend}
               className={cn(
-                'inline-flex items-center justify-center gap-2 rounded-lg px-5 py-2.5 text-sm font-semibold shadow-sm transition-colors',
+                'inline-flex w-full items-center justify-center gap-2 rounded-lg px-5 py-2.5 text-sm font-semibold shadow-sm transition-colors',
                 canRecommend
                   ? 'bg-blue-600 text-white hover:bg-blue-700'
                   : 'cursor-not-allowed bg-muted text-muted-foreground',
@@ -809,159 +1120,43 @@ export default function MobileAppPage() {
               {recommendMutation.isPending ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  최적 위치 계산 중…
+                  좋은 위치 계산 중…
                 </>
               ) : (
                 <>
                   <Sparkles className="h-4 w-4" />
-                  추천 위치 찾기
+                  공유기 위치 찾기
                 </>
               )}
             </button>
             {!latestRfRunId && sceneVersionId && (
-              <p className="text-[11px] text-amber-600 sm:text-right">
-                와이파이 위치 저장은 시뮬레이션 실행 후 가능합니다.
+              <p className="text-[11px] text-amber-600">
+                공유기 위치 저장은 시뮬레이션 실행 후 가능합니다.
               </p>
+            )}
+            {modeValidationError && !recommendMutation.isPending && (
+              <p className="text-[11px] text-amber-600">{modeValidationError}</p>
             )}
             {sceneVersionId && !canRecommend && !recommendMutation.isPending && (
-              <p className="text-[11px] text-muted-foreground sm:text-right">
-                설치 가능 영역을 먼저 지정하면 추천을 실행할 수 있습니다.
+              <p className="text-[11px] text-muted-foreground">
+                공유기를 둘 수 있는 영역을 먼저 지정하면 추천을 실행할 수 있습니다.
               </p>
             )}
           </div>
-        </div>
-      </header>
-
-      {/* 본문 — lg: 캔버스(좌) + 추천 패널(우), md↓ 단일 컬럼 */}
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-5 px-6 pb-6 lg:grid-cols-[minmax(0,1fr)_360px] lg:gap-6 lg:px-8">
-        {/* 좌측: 캔버스 + 진행 단계 */}
-        <div className="flex min-h-0 flex-col gap-4">
-          <div
+          <aside
             className={cn(
-              'relative flex min-h-[min(72vh,46rem)] flex-1 flex-col overflow-hidden rounded-2xl bg-white shadow-sm lg:min-h-[min(78vh,54rem)]',
+              'flex h-[880px] flex-col overflow-hidden rounded-2xl bg-white shadow-sm',
               CARD_BORDER,
-              'border',
-            )}
-          >
-            {!floorId ? (
-              <EmptyState message="층을 선택해 주세요." />
-            ) : sceneLoading ? (
-              <div className="flex h-full min-h-[320px] items-center justify-center gap-2 text-sm text-muted-foreground">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                도면 불러오는 중…
-              </div>
-            ) : !sceneVersionId ? (
-              <EmptyState message="도면 정보를 불러올 수 없습니다." />
-            ) : (
-              <>
-                {showSimComparison && verificationMatchesSelection && (
-                  <div className="absolute left-1/2 top-2 z-10 flex -translate-x-1/2 overflow-hidden rounded-lg border border-[#D8E3F0] bg-white shadow-sm">
-                    <button
-                      type="button"
-                      onClick={() => setSimComparisonTab('baseline')}
-                      className={cn(
-                        'px-4 py-1.5 text-xs font-semibold transition-colors',
-                        simComparisonTab === 'baseline'
-                          ? 'bg-slate-700 text-white'
-                          : 'text-slate-500 hover:bg-muted/60',
-                      )}
-                    >
-                      기존 시뮬
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSimComparisonTab('verification')}
-                      className={cn(
-                        'px-4 py-1.5 text-xs font-semibold transition-colors',
-                        simComparisonTab === 'verification'
-                          ? 'bg-blue-600 text-white'
-                          : 'text-slate-500 hover:bg-muted/60',
-                      )}
-                    >
-                      추천 검증
-                    </button>
-                  </div>
-                )}
-                <ApRecommendationCanvas
-                  sceneVersion={versionDetail}
-                  backgroundImageUrl={backgroundImageUrl}
-                  existingAps={existingAps}
-                  selectedAreas={selectedAreas}
-                  activeAreaType={activeAreaType}
-                  onAreasChange={handleAreasChange}
-                  recommendations={recommendations}
-                  selectedRecommendationRank={selectedRank}
-                  heatmapMode={useComparisonMode ? 'measurement' : 'prediction'}
-                  measurementHeatmap={canvasHeatmap}
-                  disabled={recommendMutation.isPending || createLayout.isPending}
-                />
-              </>
-            )}
-          </div>
-
-          {sceneVersionId && statusHint && pageStatus !== 'loading' && (
-            <p className="rounded-lg border border-[#E5EAF2] bg-white px-4 py-2.5 text-center text-xs text-muted-foreground shadow-sm">
-              {statusHint}
-            </p>
-          )}
-
-          {/* 진행 단계 카드 — 캔버스 아래 */}
-          <div
-            className={cn(
-              'shrink-0 rounded-2xl bg-white px-6 py-5 shadow-sm',
-              CARD_BORDER,
-              'border',
-            )}
-          >
-            <AreaControls
-              activeAreaType={activeAreaType}
-              areas={selectedAreas}
-              onTypeChange={setActiveAreaType}
-              onRemoveArea={(id) =>
-                handleAreasChange(selectedAreas.filter((area) => area.id !== id))
-              }
-            />
-            <div className="mt-5 border-t border-[#E5EAF2] pt-5">
-              <ProgressStepper activeStep={activeStep} pageStatus={pageStatus} />
-            </div>
-          </div>
-        </div>
-
-        {/* 우측: 추천 결과 패널 (모바일에서는 하단 카드) */}
-        <aside
-          className={cn(
-            'flex min-h-[280px] flex-col overflow-hidden rounded-2xl bg-white shadow-sm lg:min-h-0 lg:self-stretch',
-            CARD_BORDER,
             'border',
           )}
         >
           <div className="border-b border-[#E5EAF2] px-5 py-4">
             <div className="flex items-center justify-between gap-3">
               <h2 className="text-base font-bold text-foreground">추천 위치</h2>
-              {recommendations.length > 0 && (
-                <button
-                  type="button"
-                  onClick={handleToggleComparison}
-                  disabled={!comparisonHeatmap}
-                  className={cn(
-                    'rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors',
-                    showComparisonHeatmap
-                      ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
-                      : 'border-[#E5EAF2] bg-white text-foreground hover:bg-muted/60',
-                    !comparisonHeatmap && 'cursor-not-allowed opacity-50',
-                  )}
-                >
-                  통합 분석 보기
-                </button>
-              )}
             </div>
             {recommendations.length > 0 && (
               <p className="mt-1 text-[11px] text-muted-foreground">
-                {showComparisonHeatmap
-                  ? verificationCalibratedHeatmap
-                    ? '선택 후보의 Sionna 결과에 예측·실측 보정을 적용한 통합맵을 보고 있습니다.'
-                    : '측정 페이지의 예측·실측 통합 분석맵을 보고 있습니다.'
-                  : '추천 후보를 클릭하면 해당 위치의 예측 신호 지도가 표시됩니다.'}
+                추천 후보를 클릭하면 해당 위치만 지도에 표시됩니다.
               </p>
             )}
             {recommendationUpdatedAt && recommendations.length > 0 && (
@@ -973,62 +1168,83 @@ export default function MobileAppPage() {
 
           <div className="min-h-0 flex-1 overflow-y-auto p-4">
             {recommendations.length === 0 ? (
-              <div className="flex h-full min-h-[200px] flex-col items-center justify-center gap-2 px-4 text-center">
-                <div className="flex h-10 w-10 items-center justify-center rounded-full bg-muted">
-                  <Sparkles className="h-5 w-5 text-muted-foreground" />
+              <div style={{ animation: 'hint-enter 1.5s cubic-bezier(0.16, 1, 0.3, 1) both' }} className="flex h-full min-h-[200px] flex-col items-center justify-center gap-4 px-6 text-center">
+                <div className="flex h-12 w-12 items-center justify-center rounded-full bg-blue-50">
+                  <Sparkles className="h-5 w-5 text-blue-500" />
                 </div>
-                <p className="text-sm font-medium text-foreground/80">
-                  {pageStatus === 'loading'
-                    ? '최적 위치를 계산하고 있습니다…'
-                    : '추천 결과가 여기에 표시됩니다'}
-                </p>
-                <p className="text-xs text-muted-foreground">
-                  도면에서 설치 가능 영역을 먼저 지정한 뒤 추천을 실행해 주세요.
-                </p>
+                <div className="space-y-1.5">
+                  <p className="text-sm font-semibold text-slate-800">
+                    {pageStatus === 'loading'
+                      ? '최적 위치를 계산하고 있습니다…'
+                      : '추천 결과가 여기에 표시됩니다'}
+                  </p>
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    {pageStatus === 'loading'
+                      ? '잠시만 기다려 주세요.'
+                      : <>도면에서 설치 가능 영역을 지정한 뒤,<br />상단의 '추천 위치 찾기'를 실행해 주세요.</>}
+                  </p>
+                </div>
+                {pageStatus !== 'loading' && (
+                  <div className="rounded-lg border border-blue-100 bg-blue-50/60 px-3 py-2">
+                    <p className="text-[11px] text-blue-600">
+                      설치 가능 영역을 먼저 도면에 지정해 주세요
+                    </p>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="space-y-3">
+                <RecommendationSummaryCard
+                  response={recommendMutation.data ?? null}
+                  selectedRecommendation={selectedRecommendation}
+                />
                 <CoverageComparisonCard
                   recommendation={selectedRecommendation}
-                  coverage={measurementCoverageMetrics}
-                  loading={calibrationComparisonQuery.isLoading}
+                  coverage={integratedCoverageMetrics}
+                  usingFallback={
+                    !measurementCoverageMetrics &&
+                    !estimatedIntegratedCoverageMetrics &&
+                    !!baselineCoverageMetrics
+                  }
+                  loading={
+                    calibrationComparisonQuery.isLoading || estimatedIntegratedCoverageQuery.isLoading
+                  }
                 />
                 <SionnaVerificationCard
                   recommendation={selectedRecommendation}
-                  integratedCoverage={measurementCoverageMetrics}
+                  integratedCoverage={integratedCoverageMetrics}
                   sionnaCoverage={verificationMatchesSelection ? verificationCoverageMetrics : null}
                   calibratedSionnaCoverage={
                     verificationMatchesSelection ? verificationCalibratedCoverageMetrics : null
                   }
                   runStatus={verificationMatchesSelection ? verificationPoll.rfRun?.status ?? null : null}
                   loadingIntegrated={
-                    calibrationComparisonQuery.isLoading || verificationCalibrationQuery.isLoading
+                    calibrationComparisonQuery.isLoading ||
+                    estimatedIntegratedCoverageQuery.isLoading ||
+                    verificationCalibrationQuery.isLoading
                   }
-                  starting={createVerificationRun.isPending}
+                  verifying={verifyCandidateMutation.isPending}
                   polling={verificationMatchesSelection && verificationPoll.isPolling}
-                  canVerify={!!selectedRecommendation && !!sceneVersionId}
-                  onVerify={handleVerifyRecommendation}
-                  canCompare={verificationMatchesSelection && verificationPoll.isSucceeded}
+                  canCompare={verificationMatchesSelection}
+                  verifyDisabled={!recommendMutation.data?.run_id || !selectedRecommendation}
+                  calibrationWarning={verificationMatchesSelection ? calibrationWarning : null}
                   showComparison={showSimComparison}
+                  onVerify={handleVerifySelectedCandidate}
                   onCompare={() => {
                     setShowSimComparison((v) => !v);
                     setSimComparisonTab('verification');
                   }}
                 />
-                {showSimComparison && verificationMatchesSelection && (
+                {useComparisonMode && (
                   <SimComparisonCard
-                    baselineCoverage={
-                      baselineCoverageMetrics ??
-                      extractRunCoverageMetrics(baselineRunDetail.rfRun?.metrics_json) ??
-                      extractRunCoverageMetrics(latestRfRun?.metrics_json)
+                    integratedCoverage={integratedCoverageForComparison}
+                    recommendedCoverage={recommendedCoverageForComparison}
+                    hasIntegratedHeatmap={!!integratedHeatmap}
+                    hasRecommendedHeatmap={
+                      !!recommendedComparisonHeatmap ||
+                      (selectedRecommendation?.prediction_points?.length ?? 0) > 0
                     }
-                    verificationCoverage={
-                      verificationCalibratedCoverageMetrics ??
-                      verificationCoverageMetrics ??
-                      extractRunCoverageMetrics(verificationPoll.rfRun?.metrics_json)
-                    }
-                    hasBaselineHeatmap={!!baselineHeatmap}
-                    hasVerificationHeatmap={!!(verificationCalibratedHeatmap ?? verificationHeatmap)}
+                    recommendedIsEstimate={!recommendedComparisonHeatmap}
                     simComparisonTab={simComparisonTab}
                     onTabChange={setSimComparisonTab}
                   />
@@ -1055,6 +1271,7 @@ export default function MobileAppPage() {
             )}
           </div>
         </aside>
+        </div>
       </div>
     </div>
   );
@@ -1064,18 +1281,33 @@ function getStatusHint(
   pageStatus: PageStatus,
   pageError: string | null,
   savedRank: number | null,
-): string | null {
+): { title: string; desc?: string; variant: 'info' | 'success' | 'error' } | null {
   switch (pageStatus) {
     case 'idle':
-      return '도면 위에서 설치 가능 영역을 먼저 드래그해 주세요.';
+      return {
+        title: '설치 가능 영역을 먼저 지정해 주세요.',
+        desc: '도면 위에서 공유기를 설치할 수 있는 범위를 드래그해 선택하세요.',
+        variant: 'info',
+      };
     case 'areaSelected':
-      return '필요하면 우선 평가 영역이나 제외 영역을 추가한 뒤 추천을 실행하세요.';
+      return {
+        title: '영역이 지정되었습니다.',
+        desc: '더 정확한 추천이 필요하다면 우선 평가 영역이나 제외 영역도 함께 설정할 수 있습니다.',
+        variant: 'info',
+      };
     case 'success':
-      return savedRank != null
-        ? '추천 위치가 와이파이 설치 위치로 저장되었습니다.'
-        : '추천 위치를 확인하고 우측 패널에서 선택하세요.';
+      return {
+        title: savedRank != null
+          ? '추천 위치가 설치 위치로 저장되었습니다.'
+          : '추천이 완료되었습니다.',
+        desc: savedRank == null ? '우측 패널에서 추천 위치를 확인하고 선택해 주세요.' : undefined,
+        variant: 'success',
+      };
     case 'error':
-      return pageError ?? '추천 계산에 실패했습니다. 다시 시도해 주세요.';
+      return {
+        title: pageError ?? '추천 계산에 실패했습니다. 다시 시도해 주세요.',
+        variant: 'error',
+      };
     default:
       return null;
   }
@@ -1163,6 +1395,88 @@ function AreaControls({
   );
 }
 
+function canvasApToPhysicalAp(ap: CanvasExistingAp, targetBands: WifiBand[]): PhysicalAp {
+  const enabledRadios = (ap.radios ?? []).filter((radio) => radio.enabled !== false);
+  // 기존 AP에 radio 정보가 있으면 그대로 사용 (band 필터 없음)
+  // radio 정보가 없을 때만 targetBands로 합성
+  const radios =
+    enabledRadios.length > 0
+      ? enabledRadios
+      : targetBands.map((band) => ({
+          id: `${ap.id}-${band === '5G' ? '5g' : '2g'}`,
+          band,
+          enabled: true,
+          frequency_mhz: band === '5G' ? 5180 : 2437,
+          frequency_ghz: band === '5G' ? 5.18 : 2.437,
+          channel: band === '5G' ? 36 : 6,
+          tx_power_dbm: DEFAULT_TX_POWER_DBM,
+        }));
+
+  return {
+    id: ap.id,
+    name: ap.label ?? ap.id.toUpperCase(),
+    x: ap.x_m,
+    y: ap.y_m,
+    z: ap.z_m ?? AP_DEFAULT_Z_M,
+    movable: ap.movable ?? true,
+    radios,
+  };
+}
+
+function getRecommendationModeError({
+  mode,
+  existingApIds,
+  additionalApCount,
+  replaceTargetApIds,
+  relocateTargetApIds,
+  targetTotalAps,
+  targetBands,
+}: {
+  mode: RecommendationMode;
+  existingApIds: string[];
+  additionalApCount: number;
+  replaceTargetApIds: string[];
+  relocateTargetApIds: string[];
+  targetTotalAps: number | null;
+  targetBands: WifiBand[];
+}): string | null {
+  if (targetBands.length === 0) return '평가할 주파수를 하나 이상 선택해 주세요.';
+  if (mode === 'add' && additionalApCount < 1) {
+    return '추가할 공유기 수는 1개 이상이어야 합니다.';
+  }
+  if (mode === 'replace') {
+    if (existingApIds.length === 0) return '교체할 기존 공유기가 필요합니다.';
+    if (replaceTargetApIds.length === 0) return '교체할 공유기를 선택해 주세요.';
+  }
+  if (mode === 'relocate_all') {
+    if ((targetTotalAps ?? existingApIds.length) < 1) {
+      return '최종 공유기 수는 1개 이상이어야 합니다.';
+    }
+  }
+  if (mode === 'relocate_selected') {
+    if (existingApIds.length === 0) return '재배치할 기존 공유기가 필요합니다.';
+    if (relocateTargetApIds.length === 0) return '재배치할 공유기를 하나 이상 선택해 주세요.';
+    const fixed = existingApIds.filter((id) => !relocateTargetApIds.includes(id));
+    if (fixed.some((id) => relocateTargetApIds.includes(id))) {
+      return '고정 공유기와 재배치 공유기가 중복될 수 없습니다.';
+    }
+  }
+  return null;
+}
+
+function RecommendationAdvancedControls() {
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <span
+        className="inline-flex h-7 items-center rounded-md border border-slate-200 bg-white px-2 text-[11px] font-medium text-slate-700"
+        title="실측 데이터가 있으면 시스템이 위치별 오차를 약하게 자동 보정합니다."
+      >
+        오차 자동 보정
+      </span>
+    </div>
+  );
+}
+
 function formatBBox(bbox: ApRecommendationArea['bbox']): string {
   return `${bbox.x_min.toFixed(1)},${bbox.y_min.toFixed(1)}-${bbox.x_max.toFixed(1)},${bbox.y_max.toFixed(1)}`;
 }
@@ -1225,17 +1539,43 @@ interface GridCoverageMetrics {
 
 function computeGridCoverageMetrics(
   evaluation: CalibrationEvaluationResponse | null | undefined,
+  thresholdDbm = COVERAGE_THRESHOLD_DBM,
 ): GridCoverageMetrics | null {
-  return computeGridCoverageMetricsFromValues(evaluation?.maps.calibrated.values_dbm);
+  return computeGridCoverageMetricsFromValues(evaluation?.maps.calibrated.values_dbm, thresholdDbm);
+}
+
+function estimatedCoverageToMetrics(
+  coverage: EstimatedCoverage | null | undefined,
+  thresholdDbm = COVERAGE_THRESHOLD_DBM,
+): GridCoverageMetrics | null {
+  if (!coverage) return null;
+  const responseThreshold = Number(coverage.coverage_threshold_dbm);
+  const thresholdMatches = Number.isFinite(responseThreshold)
+    ? Math.abs(responseThreshold - thresholdDbm) < 0.001
+    : true;
+  const ratio = thresholdMatches
+    ? coverage.coverage_ratio ?? coverage.coverage_score ?? null
+    : null;
+  const average = coverage.average_rssi_dbm ?? coverage.rssi_range?.mean ?? null;
+  return {
+    coverage_threshold_dbm: Number.isFinite(responseThreshold) ? responseThreshold : thresholdDbm,
+    coverage_ratio: ratio,
+    coverage_score: ratio,
+    average_rssi_dbm: average,
+    bottom_10_percent_rssi_dbm: coverage.bottom_10_percent_rssi_dbm ?? null,
+  };
 }
 
 function extractRunCoverageMetrics(
   metricsJson: Record<string, unknown> | null | undefined,
+  thresholdDbm = COVERAGE_THRESHOLD_DBM,
 ): GridCoverageMetrics | null {
   if (!metricsJson) return null;
   const radioMap = metricsJson['radio_map'];
   if (!radioMap || typeof radioMap !== 'object') return null;
   const rm = radioMap as Record<string, unknown>;
+  const fromValues = computeGridCoverageMetricsFromValues(coerceNumberGrid(rm['values_dbm']), thresholdDbm);
+  if (fromValues) return fromValues;
   // coverage_summary 에서 직접 추출 (values_dbm 불필요)
   const cs = rm['coverage_summary'];
   if (cs && typeof cs === 'object') {
@@ -1245,7 +1585,7 @@ function extractRunCoverageMetrics(
     const bot = Number(obj['p10_rssi_dbm'] ?? obj['bottom_10_percent_rssi_dbm'] ?? obj['p10_dbm']);
     if (Number.isFinite(ratio)) {
       return {
-        coverage_threshold_dbm: COVERAGE_THRESHOLD_DBM,
+        coverage_threshold_dbm: thresholdDbm,
         coverage_ratio: ratio,
         coverage_score: ratio,
         average_rssi_dbm: Number.isFinite(avg) ? avg : null,
@@ -1254,24 +1594,25 @@ function extractRunCoverageMetrics(
     }
   }
   // fallback: values_dbm 에서 계산
-  return computeGridCoverageMetricsFromValues(coerceNumberGrid(rm['values_dbm']));
+  return null;
 }
 
 function computeGridCoverageMetricsFromValues(
   values: number[][] | null | undefined,
+  thresholdDbm = COVERAGE_THRESHOLD_DBM,
 ): GridCoverageMetrics | null {
   if (!values) return null;
   const valid = values
     .flat()
     .filter((value) => Number.isFinite(value) && value > -120);
   if (valid.length === 0) return null;
-  const covered = valid.filter((value) => value >= COVERAGE_THRESHOLD_DBM).length;
+  const covered = valid.filter((value) => value >= thresholdDbm).length;
   const sorted = [...valid].sort((a, b) => a - b);
   const bottomIndex = Math.max(0, Math.floor((sorted.length - 1) * 0.1));
   const average = valid.reduce((sum, value) => sum + value, 0) / valid.length;
   const coverageRatio = covered / valid.length;
   return {
-    coverage_threshold_dbm: COVERAGE_THRESHOLD_DBM,
+    coverage_threshold_dbm: thresholdDbm,
     coverage_ratio: coverageRatio,
     coverage_score: coverageRatio,
     average_rssi_dbm: average,
@@ -1279,20 +1620,41 @@ function computeGridCoverageMetricsFromValues(
   };
 }
 
+/** Sionna 검증 전, 추천 후보의 path-loss 예측값으로 비교용 커버리지 지표를 만든다. */
+function recommendationCoverageMetrics(
+  recommendation: ApRecommendationResult | null,
+  thresholdDbm = COVERAGE_THRESHOLD_DBM,
+): GridCoverageMetrics | null {
+  if (!recommendation) return null;
+  const ratio = recommendation.coverage_ratio ?? recommendation.coverage_score ?? null;
+  if (ratio == null) return null;
+  return {
+    coverage_threshold_dbm: thresholdDbm,
+    coverage_ratio: ratio,
+    coverage_score: ratio,
+    average_rssi_dbm: recommendation.average_rssi_dbm ?? null,
+    bottom_10_percent_rssi_dbm: recommendation.bottom_10_percent_rssi_dbm ?? null,
+  };
+}
+
 interface RecommendationHeatmap {
-  valuesDbm: number[][];
+  url?: string | null;
+  valuesDbm?: number[][];
   bounds: { min_x: number; min_y: number; max_x: number; max_y: number };
   rssiRange?: { min: number; max: number };
-  source: 'simulation';
+  source: 'measurement' | 'simulation';
 }
 
 function extractRadioMapHeatmap(
   metricsJson: Record<string, unknown> | null | undefined,
+  { calibrated = false }: { calibrated?: boolean } = {},
 ): RecommendationHeatmap | null {
   const radioMap = metricsJson?.['radio_map'];
   if (!radioMap || typeof radioMap !== 'object') return null;
   const map = radioMap as Record<string, unknown>;
-  const values = coerceNumberGrid(map['values_dbm']);
+  // calibrated=true 면 backend 가 저장한 affine 보정 grid 우선 사용
+  const valuesKey = calibrated ? 'calibrated_values_dbm' : 'values_dbm';
+  const values = coerceNumberGrid(map[valuesKey]) ?? (calibrated ? coerceNumberGrid(map['values_dbm']) : null);
   const bounds = coerceBounds(map['bounds_m']);
   if (!values || !bounds) return null;
   return {
@@ -1318,6 +1680,23 @@ function extractRfMapHeatmap(map: RfMap | null | undefined): RecommendationHeatm
     rssiRange:
       coerceRssiRange(map.metrics_json?.['color_scale']) ??
       coerceRssiRange((map.metrics_json?.['radio_map'] as Record<string, unknown> | undefined)?.['color_scale']),
+    source: 'simulation',
+  };
+}
+
+function extractJobResultHeatmap(
+  result: Record<string, unknown> | null | undefined,
+): RecommendationHeatmap | null {
+  if (!result) return null;
+  const values =
+    coerceNumberGrid(result['calibrated_values_dbm']) ??
+    coerceNumberGrid(result['values_dbm']);
+  const bounds = coerceBounds(result['bounds_m']);
+  if (!values || !bounds) return null;
+  return {
+    valuesDbm: values,
+    bounds,
+    rssiRange: coerceRssiRange(result['color_scale']),
     source: 'simulation',
   };
 }
@@ -1371,10 +1750,12 @@ function coerceRssiRange(raw: unknown): { min: number; max: number } | undefined
 function CoverageComparisonCard({
   recommendation,
   coverage,
+  usingFallback,
   loading,
 }: {
   recommendation: ApRecommendationResult | null;
   coverage: GridCoverageMetrics | null;
+  usingFallback: boolean;
   loading: boolean;
 }) {
   const predictionCoverage = recommendation?.coverage_ratio ?? recommendation?.coverage_score ?? null;
@@ -1390,36 +1771,140 @@ function CoverageComparisonCard({
         <div>
           <h3 className="text-sm font-bold text-foreground">예측 · 실측 통합 비교</h3>
           <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-            선택한 추천안의 예측맵과 최신 실측 통합 분석값을 같은 기준으로 비교합니다.
+            {usingFallback
+              ? '실측 통합맵이 없어 최신 시뮬레이션 맵을 기준으로 비교합니다.'
+              : '선택한 추천안의 예측맵과 최신 실측 통합 분석값을 같은 기준으로 비교합니다.'}
           </p>
         </div>
         {loading && <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-muted-foreground" />}
       </div>
 
       <div className="mt-3 grid grid-cols-2 gap-2">
-        <MetricTile label="추천 예측 커버리지" value={formatCoveragePercent(predictionCoverage)} />
-        <MetricTile label="통합 분석 커버리지" value={formatCoveragePercent(measuredCoverage)} />
-        <MetricTile label="커버리지 차이" value={formatCoverageDelta(coverageDelta)} />
+        <MetricTile label="추천 예측 신호 범위" value={formatCoveragePercent(predictionCoverage)} />
+        <MetricTile label={usingFallback ? '시뮬레이션 신호 범위' : '통합 분석 신호 범위'} value={formatCoveragePercent(measuredCoverage)} />
+        <MetricTile label="신호 범위 차이" value={formatCoverageDelta(coverageDelta)} />
         <MetricTile
-          label="기준 RSSI"
+          label="기준 신호"
           value={coverage?.coverage_threshold_dbm != null ? `${coverage.coverage_threshold_dbm.toFixed(0)} dBm` : '-67 dBm'}
         />
         <MetricTile
-          label="예측 평균 RSSI"
+          label="예측 평균 신호"
           value={formatDbm(recommendation?.average_rssi_dbm)}
         />
-        <MetricTile label="통합 평균 RSSI" value={formatDbm(coverage?.average_rssi_dbm)} />
+        <MetricTile label={usingFallback ? '시뮬레이션 평균 신호' : '통합 평균 신호'} value={formatDbm(coverage?.average_rssi_dbm)} />
         <MetricTile
           label="예측 하위 10%"
           value={formatDbm(recommendation?.bottom_10_percent_rssi_dbm)}
         />
         <MetricTile
-          label="통합 하위 10%"
+          label={usingFallback ? '시뮬레이션 하위 10%' : '통합 하위 10%'}
           value={formatDbm(coverage?.bottom_10_percent_rssi_dbm)}
         />
       </div>
     </section>
   );
+}
+
+function RecommendationSummaryCard({
+  response,
+  selectedRecommendation,
+}: {
+  response: ApRecommendationResponse | null;
+  selectedRecommendation: ApRecommendationResult | null;
+}) {
+  const score = selectedRecommendation?.score_breakdown ?? response?.score_breakdown ?? {};
+  const bandScores = (score['band_scores'] ?? {}) as Record<string, Record<string, unknown>>;
+  const bandMeta = response?.band_metadata as Record<string, unknown> | null | undefined;
+  const coverageSemantics = response?.coverage_semantics;
+  const targetBands = Array.isArray(bandMeta?.['requested_bands'])
+    ? (bandMeta?.['requested_bands'] as unknown[]).map(formatBandLabel).join(', ')
+    : Array.isArray(response?.physical_aps_snapshot)
+      ? '공유기 설정값'
+      : '-';
+  const combinePolicy =
+    typeof bandMeta?.['combine_policy'] === 'string' ? bandMeta['combine_policy'] : '-';
+  const mode = formatRecommendationModeLabel(response?.recommendation_mode);
+
+  return (
+    <section className="rounded-xl border border-[#D8E3F0] bg-[#F8FAFC] p-4">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <h3 className="text-sm font-bold text-foreground">추천 결과 요약</h3>
+          {response?.mode_explanation && (
+            <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+              {response.mode_explanation}
+            </p>
+          )}
+        </div>
+      </div>
+      <div className="mt-3 grid grid-cols-2 gap-2">
+        <MetricTile label="추천 방식" value={mode} />
+        <MetricTile label="평가 주파수" value={targetBands} />
+        <MetricTile label="통합 방식" value={formatCombinePolicyLabel(String(combinePolicy))} />
+        <MetricTile label="빠른 평가 점수" value={selectedRecommendation ? selectedRecommendation.score.toFixed(3) : '-'} />
+        <MetricTile label="정밀 평가 점수" value={selectedRecommendation?.verified_score != null ? selectedRecommendation.verified_score.toFixed(3) : '-'} />
+        <MetricTile label="커버리지" value={formatCoveragePercent(pickScoreNumber(score, 'coverage_ratio', 'coverage_score'))} />
+        <MetricTile label="평균 신호" value={formatDbm(pickScoreNumber(score, 'average_rssi_dbm', 'average_rssi'))} />
+        <MetricTile label="약한 구역 개선" value={formatDbm(pickScoreNumber(score, 'weak_zone_improvement_db', 'weak_zone_improvement'))} />
+        <MetricTile label="하위 10% 신호" value={formatDbm(pickScoreNumber(score, 'bottom_10_percent_rssi_dbm', 'bottom_10_percent'))} />
+      </div>
+      {coverageSemantics?.rssi_is_not_summed === true && (
+        <p className="mt-3 rounded-lg border border-blue-100 bg-blue-50 px-3 py-2 text-[11px] leading-relaxed text-blue-700">
+          여러 공유기의 신호는 단순히 더하지 않고, 각 위치에서 가장 잘 잡히는 공유기 신호를 기준으로 커버리지를 평가합니다.
+        </p>
+      )}
+      {Object.keys(bandScores).length > 0 && (
+        <div className="mt-3 grid grid-cols-3 gap-2">
+          {(['5G', '2.4G', 'overall'] as const).map((band) => {
+            const data = bandScores[band];
+            if (!data) return null;
+            return (
+              <MetricTile
+                key={band}
+                label={`${formatBandLabel(band)} 커버리지`}
+                value={formatCoveragePercent(numberFromRecord(data, 'coverage_ratio'))}
+              />
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function formatBandLabel(value: unknown): string {
+  if (value === '5G') return '5GHz';
+  if (value === '2.4G') return '2.4GHz';
+  if (value === 'overall') return '전체';
+  return String(value ?? '-');
+}
+
+function formatCombinePolicyLabel(value: string): string {
+  if (value === 'prefer_5g_then_2g') return '5GHz 우선, 2.4GHz 보완';
+  if (value === 'max') return '더 강한 신호 기준';
+  if (value === 'weighted') return '가중 평균';
+  return value === '-' ? '-' : value;
+}
+
+function formatRecommendationModeLabel(value: unknown): string {
+  if (value === 'add') return '공유기 추가';
+  if (value === 'replace') return '공유기 교체';
+  if (value === 'relocate_all') return '전체 재배치';
+  if (value === 'relocate_selected') return '선택 재배치';
+  return String(value ?? '-');
+}
+
+function numberFromRecord(source: Record<string, unknown>, key: string): number | null {
+  const value = source[key];
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function pickScoreNumber(source: Record<string, unknown>, ...keys: string[]): number | null {
+  for (const key of keys) {
+    const value = source[key];
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+  }
+  return null;
 }
 
 function SionnaVerificationCard({
@@ -1429,12 +1914,13 @@ function SionnaVerificationCard({
   calibratedSionnaCoverage,
   runStatus,
   loadingIntegrated,
-  starting,
+  verifying,
   polling,
-  canVerify,
-  onVerify,
   canCompare,
+  verifyDisabled,
+  calibrationWarning,
   showComparison,
+  onVerify,
   onCompare,
 }: {
   recommendation: ApRecommendationResult | null;
@@ -1443,12 +1929,13 @@ function SionnaVerificationCard({
   calibratedSionnaCoverage: GridCoverageMetrics | null;
   runStatus: string | null;
   loadingIntegrated: boolean;
-  starting: boolean;
+  verifying: boolean;
   polling: boolean;
-  canVerify: boolean;
-  onVerify: () => void;
   canCompare: boolean;
+  verifyDisabled: boolean;
+  calibrationWarning: string | null;
   showComparison: boolean;
+  onVerify: () => void;
   onCompare: () => void;
 }) {
   const predictionCoverage = recommendation?.coverage_ratio ?? recommendation?.coverage_score ?? null;
@@ -1460,15 +1947,15 @@ function SionnaVerificationCard({
     calibratedSionnaRatio != null && integratedRatio != null
       ? calibratedSionnaRatio - integratedRatio
       : null;
-  const isBusy = starting || polling;
+  const isBusy = verifying || polling;
 
   return (
     <section className="rounded-xl border border-[#D8E3F0] bg-white p-4">
       <div className="flex items-start justify-between gap-3">
         <div>
-          <h3 className="text-sm font-bold text-foreground">Sionna 검증 비교</h3>
+          <h3 className="text-sm font-bold text-foreground">정밀 검증 비교</h3>
           <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-            선택 후보를 실제 RF 시뮬레이션으로 다시 돌리고 현재 통합맵과 비교합니다.
+            선택한 후보 위치에 공유기를 배치하고 전파 시뮬레이션을 실행해 현재 통합맵과 비교합니다.
           </p>
         </div>
         {(isBusy || loadingIntegrated) && (
@@ -1480,53 +1967,53 @@ function SionnaVerificationCard({
         <button
           type="button"
           onClick={onVerify}
-          disabled={!canVerify || isBusy}
+          disabled={verifyDisabled || isBusy}
           className={cn(
-            'flex-1 rounded-lg border py-2.5 text-sm font-medium transition-colors',
-            canVerify && !isBusy
-              ? 'border-blue-500 bg-blue-600 text-white hover:bg-blue-700'
-              : 'cursor-not-allowed border-[#E5EAF2] bg-muted text-muted-foreground',
+            'flex-1 rounded-lg border px-3 py-2.5 text-sm font-medium transition-colors',
+            'border-[#D8E3F0] bg-white text-slate-600 hover:bg-muted/60',
+            'disabled:cursor-not-allowed disabled:opacity-50',
           )}
         >
-        {starting ? (
-          <span className="inline-flex items-center justify-center gap-1.5">
-            <Loader2 className="h-4 w-4 animate-spin" />
-            검증 시작 중
-          </span>
-        ) : polling ? (
-          <span className="inline-flex items-center justify-center gap-1.5">
-            <Loader2 className="h-4 w-4 animate-spin" />
-            Sionna 검증 중
-          </span>
-        ) : (
-          '선택 후보 Sionna 검증'
-        )}
+          {isBusy ? (
+            <span className="inline-flex items-center justify-center gap-1.5">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              {verifying ? '비교 요청 중' : '정밀 시뮬레이션 실행 중'}
+            </span>
+          ) : (
+            '현재 위치와 비교'
+          )}
         </button>
         {canCompare && (
           <button
             type="button"
             onClick={onCompare}
             className={cn(
-              'rounded-lg border px-3 py-2.5 text-sm font-medium transition-colors',
+              'flex-1 rounded-lg border px-3 py-2.5 text-sm font-medium transition-colors',
               showComparison
                 ? 'border-emerald-400 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
                 : 'border-[#D8E3F0] bg-white text-slate-600 hover:bg-muted/60',
             )}
           >
-            {showComparison ? '비교 종료' : '비교하기'}
+            {showComparison ? '비교 닫기' : '비교 보기'}
           </button>
         )}
       </div>
 
+      {calibrationWarning && (
+        <p className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] leading-relaxed text-amber-700">
+          {calibrationWarning}
+        </p>
+      )}
+
       <div className="mt-3 grid grid-cols-2 gap-2">
-        <MetricTile label="간이 예측 커버리지" value={formatCoveragePercent(predictionCoverage)} />
-        <MetricTile label="Sionna raw 커버리지" value={formatCoveragePercent(sionnaRatio)} />
-        <MetricTile label="보정 Sionna 커버리지" value={formatCoveragePercent(calibratedSionnaRatio)} />
-        <MetricTile label="현재 통합맵 커버리지" value={formatCoveragePercent(integratedRatio)} />
-        <MetricTile label="보정 Sionna-통합 차이" value={formatCoverageDelta(sionnaVsIntegrated)} />
-        <MetricTile label="Sionna 평균 RSSI" value={formatDbm(sionnaCoverage?.average_rssi_dbm)} />
-        <MetricTile label="보정 Sionna 평균" value={formatDbm(calibratedSionnaCoverage?.average_rssi_dbm)} />
-        <MetricTile label="Sionna 하위 10%" value={formatDbm(sionnaCoverage?.bottom_10_percent_rssi_dbm)} />
+        <MetricTile label="빠른 예측 신호 범위" value={formatCoveragePercent(predictionCoverage)} />
+        <MetricTile label="정밀 예측 신호 범위" value={formatCoveragePercent(sionnaRatio)} />
+        <MetricTile label="보정 후 정밀 신호 범위" value={formatCoveragePercent(calibratedSionnaRatio)} />
+        <MetricTile label="현재 통합맵 신호 범위" value={formatCoveragePercent(integratedRatio)} />
+        <MetricTile label="정밀-통합 차이" value={formatCoverageDelta(sionnaVsIntegrated)} />
+        <MetricTile label="정밀 평균 신호" value={formatDbm(sionnaCoverage?.average_rssi_dbm)} />
+        <MetricTile label="보정 후 평균 신호" value={formatDbm(calibratedSionnaCoverage?.average_rssi_dbm)} />
+        <MetricTile label="정밀 하위 10%" value={formatDbm(sionnaCoverage?.bottom_10_percent_rssi_dbm)} />
         <MetricTile label="실행 상태" value={runStatus ?? '-'} />
       </div>
     </section>
@@ -1534,44 +2021,51 @@ function SionnaVerificationCard({
 }
 
 function SimComparisonCard({
-  baselineCoverage,
-  verificationCoverage,
-  hasBaselineHeatmap,
-  hasVerificationHeatmap,
+  integratedCoverage,
+  recommendedCoverage,
+  hasIntegratedHeatmap,
+  hasRecommendedHeatmap,
+  recommendedIsEstimate,
   simComparisonTab,
   onTabChange,
 }: {
-  baselineCoverage: GridCoverageMetrics | null;
-  verificationCoverage: GridCoverageMetrics | null;
-  hasBaselineHeatmap: boolean;
-  hasVerificationHeatmap: boolean;
+  integratedCoverage: GridCoverageMetrics | null;
+  recommendedCoverage: GridCoverageMetrics | null;
+  hasIntegratedHeatmap: boolean;
+  hasRecommendedHeatmap: boolean;
+  recommendedIsEstimate: boolean;
   simComparisonTab: 'baseline' | 'verification';
   onTabChange: (tab: 'baseline' | 'verification') => void;
 }) {
-  const bCov = baselineCoverage?.coverage_ratio ?? baselineCoverage?.coverage_score ?? null;
-  const vCov = verificationCoverage?.coverage_ratio ?? verificationCoverage?.coverage_score ?? null;
+  const bCov = integratedCoverage?.coverage_ratio ?? integratedCoverage?.coverage_score ?? null;
+  const vCov = recommendedCoverage?.coverage_ratio ?? recommendedCoverage?.coverage_score ?? null;
   const covDelta = bCov != null && vCov != null ? vCov - bCov : null;
   const rssiDelta =
-    baselineCoverage?.average_rssi_dbm != null && verificationCoverage?.average_rssi_dbm != null
-      ? verificationCoverage.average_rssi_dbm - baselineCoverage.average_rssi_dbm
+    integratedCoverage?.average_rssi_dbm != null && recommendedCoverage?.average_rssi_dbm != null
+      ? recommendedCoverage.average_rssi_dbm - integratedCoverage.average_rssi_dbm
       : null;
   const botDelta =
-    baselineCoverage?.bottom_10_percent_rssi_dbm != null &&
-    verificationCoverage?.bottom_10_percent_rssi_dbm != null
-      ? verificationCoverage.bottom_10_percent_rssi_dbm - baselineCoverage.bottom_10_percent_rssi_dbm
+    integratedCoverage?.bottom_10_percent_rssi_dbm != null &&
+    recommendedCoverage?.bottom_10_percent_rssi_dbm != null
+      ? recommendedCoverage.bottom_10_percent_rssi_dbm - integratedCoverage.bottom_10_percent_rssi_dbm
       : null;
 
   return (
     <section className="rounded-xl border border-emerald-200 bg-emerald-50 p-4">
-      <h3 className="text-sm font-bold text-emerald-800">기존 시뮬 vs 추천 검증 비교</h3>
+      <h3 className="text-sm font-bold text-emerald-800">현재 위치 vs 추천 위치 비교</h3>
       <p className="mt-0.5 text-[11px] text-emerald-700">
-        좌측 지도 탭으로 기존/추천 맵을 전환하세요.
+        좌측 지도 탭으로 현재/추천 위치 맵을 전환하세요.
       </p>
+      {recommendedIsEstimate && (
+        <p className="mt-1 text-[11px] text-amber-700">
+          추천 위치는 아직 정밀 시뮬레이션 결과가 없어 path-loss 기반 예측값으로 비교합니다.
+        </p>
+      )}
 
       <div className="mt-3 grid grid-cols-3 gap-2 text-center">
         <div className="text-[10px] font-semibold text-muted-foreground" />
-        <div className="text-[10px] font-semibold text-slate-600">기존 시뮬</div>
-        <div className="text-[10px] font-semibold text-blue-600">추천 검증</div>
+        <div className="text-[10px] font-semibold text-slate-600">현재 위치</div>
+        <div className="text-[10px] font-semibold text-blue-600">추천 위치</div>
 
         <div className="rounded-lg bg-white px-2 py-2 text-[10px] font-medium text-muted-foreground">커버리지</div>
         <div className={cn('rounded-lg px-2 py-2 text-sm font-bold', simComparisonTab === 'baseline' ? 'bg-slate-100 text-slate-800' : 'bg-white text-slate-600')}>
@@ -1581,60 +2075,60 @@ function SimComparisonCard({
           {formatCoveragePercent(vCov)}
         </div>
 
-        <div className="rounded-lg bg-white px-2 py-2 text-[10px] font-medium text-muted-foreground">평균 RSSI</div>
+        <div className="rounded-lg bg-white px-2 py-2 text-[10px] font-medium text-muted-foreground">평균 신호</div>
         <div className={cn('rounded-lg px-2 py-2 text-sm font-bold', simComparisonTab === 'baseline' ? 'bg-slate-100 text-slate-800' : 'bg-white text-slate-600')}>
-          {formatDbm(baselineCoverage?.average_rssi_dbm)}
+          {formatDbm(integratedCoverage?.average_rssi_dbm)}
         </div>
         <div className={cn('rounded-lg px-2 py-2 text-sm font-bold', simComparisonTab === 'verification' ? 'bg-blue-100 text-blue-800' : 'bg-white text-blue-600')}>
-          {formatDbm(verificationCoverage?.average_rssi_dbm)}
+          {formatDbm(recommendedCoverage?.average_rssi_dbm)}
         </div>
 
         <div className="rounded-lg bg-white px-2 py-2 text-[10px] font-medium text-muted-foreground">하위 10%</div>
         <div className={cn('rounded-lg px-2 py-2 text-sm font-bold', simComparisonTab === 'baseline' ? 'bg-slate-100 text-slate-800' : 'bg-white text-slate-600')}>
-          {formatDbm(baselineCoverage?.bottom_10_percent_rssi_dbm)}
+          {formatDbm(integratedCoverage?.bottom_10_percent_rssi_dbm)}
         </div>
         <div className={cn('rounded-lg px-2 py-2 text-sm font-bold', simComparisonTab === 'verification' ? 'bg-blue-100 text-blue-800' : 'bg-white text-blue-600')}>
-          {formatDbm(verificationCoverage?.bottom_10_percent_rssi_dbm)}
+          {formatDbm(recommendedCoverage?.bottom_10_percent_rssi_dbm)}
         </div>
       </div>
 
       <div className="mt-3 grid grid-cols-3 gap-2">
         <DeltaTile label="커버리지 변화" delta={covDelta} isRatio />
-        <DeltaTile label="평균 RSSI 변화" delta={rssiDelta} unit="dBm" />
+        <DeltaTile label="평균 신호 변화" delta={rssiDelta} unit="dBm" />
         <DeltaTile label="하위 10% 변화" delta={botDelta} unit="dBm" />
       </div>
 
-      {(hasBaselineHeatmap || hasVerificationHeatmap) && (
+      {(hasIntegratedHeatmap || hasRecommendedHeatmap) && (
         <div className="mt-3 flex gap-2">
           <button
             type="button"
-            disabled={!hasBaselineHeatmap}
+            disabled={!hasIntegratedHeatmap}
             onClick={() => onTabChange('baseline')}
             className={cn(
               'flex-1 rounded-md border py-1.5 text-xs font-medium transition-colors',
               simComparisonTab === 'baseline'
                 ? 'border-slate-400 bg-slate-700 text-white'
-                : hasBaselineHeatmap
+                : hasIntegratedHeatmap
                   ? 'border-[#D8E3F0] bg-white text-slate-500 hover:bg-muted/60'
                   : 'cursor-not-allowed border-[#E5EAF2] bg-muted text-muted-foreground/50',
             )}
           >
-            기존 시뮬 보기
+            현재 위치 보기
           </button>
           <button
             type="button"
-            disabled={!hasVerificationHeatmap}
+            disabled={!hasRecommendedHeatmap}
             onClick={() => onTabChange('verification')}
             className={cn(
               'flex-1 rounded-md border py-1.5 text-xs font-medium transition-colors',
               simComparisonTab === 'verification'
                 ? 'border-blue-500 bg-blue-600 text-white'
-                : hasVerificationHeatmap
+                : hasRecommendedHeatmap
                   ? 'border-[#D8E3F0] bg-white text-slate-500 hover:bg-muted/60'
                   : 'cursor-not-allowed border-[#E5EAF2] bg-muted text-muted-foreground/50',
             )}
           >
-            추천 검증 보기
+            추천 위치 보기
           </button>
         </div>
       )}
@@ -1841,9 +2335,11 @@ function RecommendationCard({
   onSelect: () => void;
 }) {
   const RANK_STYLES = [
-    { border: 'border-emerald-300', badge: 'bg-emerald-500', selectedBorder: 'border-emerald-400 ring-1 ring-emerald-300' },
-    { border: 'border-blue-300',    badge: 'bg-blue-500',    selectedBorder: 'border-blue-400 ring-1 ring-blue-300' },
-    { border: 'border-orange-300',  badge: 'bg-orange-500',  selectedBorder: 'border-orange-400 ring-1 ring-orange-300' },
+    { border: 'border-[#8BDFDD]', badge: 'bg-[#8BDFDD]',  selectedBorder: 'border-[#8BDFDD] ring-1 ring-[#8BDFDD]/60', savedButton: 'border-[#8BDFDD] bg-[#8BDFDD] text-white' },
+    { border: 'border-[#C47BE4]', badge: 'bg-[#C47BE4]',  selectedBorder: 'border-[#C47BE4] ring-1 ring-[#9B8EC7]/60', savedButton: 'border-[#C47BE4] bg-[#C47BE4] text-white' },
+    { border: 'border-[#FF8FB7]', badge: 'bg-[#FF8FB7]',  selectedBorder: 'border-[#FF8FB7] ring-1 ring-[#F075AE]/60', savedButton: 'border-[#FF8FB7] bg-[#FF8FB7] text-white' },
+    { border: 'border-[#67C090]', badge: 'bg-[#67C090]',  selectedBorder: 'border-[#67C090] ring-1 ring-[#67C090]/60', savedButton: 'border-[#67C090] bg-[#67C090] text-white' },
+    { border: 'border-[#D8D365]', badge: 'bg-[#D8D365]',  selectedBorder: 'border-[#D8D365] ring-1 ring-[#D8D365]/60', savedButton: 'border-[#D8D365] bg-[#D8D365] text-white' },
   ];
   const style = RANK_STYLES[(rec.rank - 1) % RANK_STYLES.length];
 
@@ -1878,8 +2374,14 @@ function RecommendationCard({
             우선 평가 영역에 가장 잘 닿는 위치
           </p>
           <p className="mt-2 text-xs text-muted-foreground">
-            후보 점수{' '}
-            <span className="font-semibold text-foreground">{rec.score.toFixed(1)}</span>
+            빠른 평가{' '}
+            <span className="font-semibold text-foreground">{rec.score.toFixed(3)}</span>
+            {rec.verified_score != null && (
+              <>
+                {' '}· 보정 점수{' '}
+                <span className="font-semibold text-emerald-700">{rec.verified_score.toFixed(3)}</span>
+              </>
+            )}
           </p>
           <p className="mt-0.5 text-[11px] text-muted-foreground">
             탐색 후보 수 {rec.candidates_evaluated}
@@ -1896,7 +2398,7 @@ function RecommendationCard({
         className={cn(
           'mt-4 w-full rounded-lg border py-2.5 text-sm font-medium transition-colors',
           saved
-            ? 'border-emerald-500 bg-emerald-500 text-white'
+            ? style.savedButton
             : 'border-[#E5EAF2] bg-[#F8FAFC] text-foreground hover:bg-muted/60 disabled:cursor-not-allowed disabled:opacity-50',
         )}
       >
@@ -1925,52 +2427,48 @@ function ProgressStepper({
   activeStep: number;
   pageStatus: PageStatus;
 }) {
-  return (
-    <ol className="flex items-start">
-      {PROGRESS_STEPS.map((step, index) => {
-        const done =
-          step.id < activeStep ||
-          (step.id === 1 && pageStatus !== 'idle') ||
-          (step.id === 2 && (pageStatus === 'success' || pageStatus === 'loading')) ||
-          (step.id === 3 && activeStep >= 3);
-        const current = step.id === activeStep && pageStatus !== 'error';
-        const isLast = index === PROGRESS_STEPS.length - 1;
+  const steps = PROGRESS_STEPS.map((step) => ({
+    ...step,
+    done:
+      step.id < activeStep ||
+      (step.id === 1 && pageStatus !== 'idle') ||
+      (step.id === 2 && (pageStatus === 'success' || pageStatus === 'loading')) ||
+      (step.id === 3 && activeStep >= 3),
+    current: step.id === activeStep && pageStatus !== 'error',
+  }));
 
+  return (
+    <ol className="flex w-full">
+      {steps.map((step, index) => {
+        const isFirst = index === 0;
+        const isLast = index === steps.length - 1;
+        const connectorDone = step.id <= activeStep;
         return (
-          <li key={step.id} className="flex min-w-0 flex-1 items-start">
-            <div className="flex min-w-0 flex-1 flex-col items-center gap-2">
+          <li key={step.id} className="flex min-w-0 flex-1 flex-col items-center">
+            {/* 원 + 양쪽 연결선 */}
+            <div className="flex w-full items-center">
+              <div className={cn('h-0.5 flex-1', isFirst ? 'invisible' : connectorDone ? 'bg-emerald-400' : 'bg-[#E5EAF2]')} aria-hidden="true" />
               <div
                 className={cn(
                   'flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-bold',
-                  done && !current && 'bg-emerald-500 text-white',
-                  current && 'bg-blue-600 text-white',
-                  !done && !current && 'bg-muted text-muted-foreground',
+                  step.done && !step.current && 'bg-emerald-500 text-white',
+                  step.current && 'bg-blue-600 text-white',
+                  !step.done && !step.current && 'bg-muted text-muted-foreground',
                 )}
               >
-                {done && !current ? (
-                  <CheckCircle2 className="h-4 w-4" />
-                ) : (
-                  step.id
-                )}
+                {step.done && !step.current ? <CheckCircle2 className="h-4 w-4" /> : step.id}
               </div>
-              <span
-                className={cn(
-                  'max-w-28 text-center text-xs leading-tight',
-                  current ? 'font-semibold text-foreground' : 'text-muted-foreground',
-                )}
-              >
-                {step.label}
-              </span>
+              <div className={cn('h-0.5 flex-1', isLast ? 'invisible' : step.id < activeStep ? 'bg-emerald-400' : 'bg-[#E5EAF2]')} aria-hidden="true" />
             </div>
-            {!isLast && (
-              <div
-                className={cn(
-                  'mt-4 h-0.5 min-w-4 flex-1',
-                  step.id < activeStep ? 'bg-emerald-400' : 'bg-[#E5EAF2]',
-                )}
-                aria-hidden="true"
-              />
-            )}
+            {/* 라벨 */}
+            <span
+              className={cn(
+                'mt-2 text-center text-xs leading-tight',
+                step.current ? 'font-semibold text-foreground' : 'text-muted-foreground',
+              )}
+            >
+              {step.label}
+            </span>
           </li>
         );
       })}

@@ -59,6 +59,13 @@ JOB_STATUS_FAILED = "failed"
 
 RF_BACKEND_LOCAL = "local"
 
+RF_REQUEST_METADATA_KEYS = (
+    "physical_aps_snapshot",
+    "band_metadata",
+    "coverage_semantics",
+    "normalization_warnings",
+)
+
 
 # ============================================================
 # Submit
@@ -111,6 +118,7 @@ async def submit_via_local_ai_api(
             "metadata": metadata or {},
             "calibration": calibration_meta,
             "backend": RF_BACKEND_LOCAL,
+            **_request_metadata_fields(metadata),
         },
         metrics_json={},
     )
@@ -120,6 +128,7 @@ async def submit_via_local_ai_api(
         "scene_version_id": str(sv.id),
         "access_points": access_points,
         "simulation": simulation,
+        "metadata": metadata or {},
         "requested_by": current_user.email,
         "backend": RF_BACKEND_LOCAL,
         "local": {
@@ -320,6 +329,22 @@ def _persist_local_success(
         ).scalar_one_or_none()
         if rf_run is not None:
             rf_run.status = JOB_STATUS_DONE
+            # 검증 run 이면 저장된 affine 보정값 적용해 calibrated_values_dbm 함께 저장
+            affine_meta: dict = {}
+            raw_values = radio_map_meta.get("values_dbm")
+            if raw_values and rf_run.run_type == "ap_recommendation_verify":
+                from app.services.rf.calibration_worker.apply import (
+                    get_latest_affine_calibration,
+                    apply_affine_to_values,
+                )
+                affine = get_latest_affine_calibration(db, str(rf_run.floor_id))
+                if affine:
+                    radio_map_meta["calibrated_values_dbm"] = apply_affine_to_values(
+                        raw_values, affine["slope"], affine["intercept_db"]
+                    )
+                    affine_meta = {"applied": True, **affine}
+                else:
+                    affine_meta = {"applied": False}
             rf_run.metrics_json = {
                 "radio_map": radio_map_meta,
                 "runtime": {
@@ -327,6 +352,7 @@ def _persist_local_success(
                     "sionna_run_id": sionna_run_id,
                 },
                 "config": artifacts.get("config") or {},
+                "affine_calibration": affine_meta,
             }
             _create_local_rf_maps(db, rf_run, image_url=image_url, radio_map_meta=radio_map_meta)
 
@@ -416,7 +442,7 @@ def _persist_local_failure(
 def _create_local_rf_maps(
     db: Session, rf_run: RfRun, *, image_url: str | None, radio_map_meta: dict[str, Any]
 ) -> None:
-    """heatmap RfMap row 1개 생성 (가능한 경우). SageMaker 경로의 _create_rf_map_rows 와 같은 의도."""
+    """heatmap RfMap row 1개 생성. RF 서버 이미지를 S3에 업로드해 presigned URL로 프론트에 전달."""
     if not image_url:
         return
     cell_size_m = radio_map_meta.get("cell_size_m") or 0.5
@@ -432,12 +458,45 @@ def _create_local_rf_maps(
         "grid_shape": radio_map_meta.get("grid_shape"),
         "color_scale": radio_map_meta.get("color_scale"),
     }
+
+    # RF 서버(localhost:PORT)의 이미지 URL은 브라우저에서 접근 불가 →
+    # 백엔드에서 이미지를 다운로드해 S3에 올리고 s3:// URI로 교체.
+    # S3 업로드 실패 시 원본 URL 유지 (fallback).
+    storage_url = image_url
+    try:
+        import os as _os
+        import uuid as _uuid
+        from urllib.parse import urlparse as _urlparse
+        import httpx
+        from app.services import _s3
+        from app.services import ai_api_client as _ai_client
+
+        # image_url 이 "http://localhost:9000/..." 형태면 실제 AI 서버 주소로 교체.
+        actual_base = _ai_client._base_url().rstrip("/")
+        parsed = _urlparse(image_url)
+        download_url = actual_base + parsed.path + (f"?{parsed.query}" if parsed.query else "")
+
+        headers: dict = {}
+        _key = _os.getenv("AI_INTERNAL_API_KEY") or _os.getenv("INTERNAL_API_KEY") or ""
+        if _key:
+            headers["X-Internal-API-Key"] = _key
+
+        resp = httpx.get(download_url, headers=headers, timeout=60)
+        resp.raise_for_status()
+        content_type = resp.headers.get("content-type", "image/png")
+        ext = "png" if "png" in content_type else "jpg"
+        key = f"rf-maps/{rf_run.id}/{_uuid.uuid4()}.{ext}"
+        storage_url = _s3.upload_bytes(key, resp.content, content_type=content_type)
+        logger.info("RF 히트맵 S3 업로드 완료: %s → %s", download_url, storage_url)
+    except Exception as exc:
+        logger.warning("RF 히트맵 S3 업로드 실패, 원본 URL 유지: %s", exc)
+
     db.add(
         RfMap(
             rf_run_id=rf_run.id,
             map_type="heatmap",
             resolution_cm=resolution_cm,
-            storage_url=image_url,
+            storage_url=storage_url,
             bounds_json=radio_map_meta.get("bounds_m") or {},
             metrics_json=metrics,
         )
@@ -563,3 +622,9 @@ def _build_sionna_request_payload(
 # ============================================================
 def _now_utc() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _request_metadata_fields(metadata: dict[str, Any] | None) -> dict[str, Any]:
+    if not metadata:
+        return {}
+    return {key: metadata[key] for key in RF_REQUEST_METADATA_KEYS if key in metadata}
