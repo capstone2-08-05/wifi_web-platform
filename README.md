@@ -84,17 +84,10 @@ flowchart LR
 |---|---|
 | 프론트엔드 | React, TypeScript, Vite, TanStack Query, Zustand, Konva, Tailwind CSS |
 | 백엔드 | FastAPI, SQLAlchemy, PostgreSQL + PostGIS, Alembic |
-| AI · 전파 예측 | U-Net, YOLO, OpenCV, EasyOCR, Sionna RT, scikit-learn |
+| AI, 전파 예측 | U-Net, YOLO, OpenCV, EasyOCR, Sionna RT, scikit-learn |
 | 모바일 | Kotlin, Jetpack Compose, ARCore |
 | 인프라 | AWS (S3, SageMaker), Docker, GitHub Actions |
 
-## 팀 눈사람
-
-| 이름 | 담당 |
-|---|---|
-| [강성경](https://github.com/sunggyeong) | AI 모델 학습, 도면 인식 고도화, 실측 보정 설계, 추천 로직 개선, 측정 앱 |
-| [윤수현](https://github.com/Y00nS00Hyun) | 웹 프론트엔드, 예측·추천 결과 시각화, Sionna RT 전파 예측 초기 구현 |
-| [장혜승](https://github.com/1129hs) | 백엔드, 초기 도면 처리·추천 로직, GPR 보정, 웹·모바일 연동 |
 
 ## 레포지토리
 
@@ -106,4 +99,4 @@ flowchart LR
 
 ## 실행 방법
 
-설치와 실행은 [실행 가이드](docs/SETUP.md)에 정리되어 있습니다.
+설치와 실행은 [실행 가이드](SETUP.md)에 정리되어 있습니다.
