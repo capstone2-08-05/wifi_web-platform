@@ -115,11 +115,11 @@ flowchart LR
 
 | 영역 | 기술 |
 |---|---|
-| **프론트엔드** | React, TypeScript, Vite, TanStack Query, Zustand, Konva, Tailwind CSS |
-| **백엔드** | FastAPI, SQLAlchemy, PostgreSQL + PostGIS, Alembic |
-| **AI, 전파 예측** | U-Net, YOLO, OpenCV, EasyOCR, Sionna RT, scikit-learn |
-| **모바일** | Kotlin, Jetpack Compose, ARCore |
-| **인프라** | AWS (S3, SageMaker), Docker, GitHub Actions |
+| **프론트엔드** | ![React](https://img.shields.io/badge/React-20232A?style=flat-square&logo=react&logoColor=61DAFB) ![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white) ![Vite](https://img.shields.io/badge/Vite-646CFF?style=flat-square&logo=vite&logoColor=white) ![TanStack Query](https://img.shields.io/badge/TanStack%20Query-FF4154?style=flat-square&logo=reactquery&logoColor=white) ![Zustand](https://img.shields.io/badge/Zustand-443E38?style=flat-square) ![Konva](https://img.shields.io/badge/Konva-0D83CD?style=flat-square&logo=konva&logoColor=white) ![Tailwind CSS](https://img.shields.io/badge/Tailwind%20CSS-06B6D4?style=flat-square&logo=tailwindcss&logoColor=white) |
+| **백엔드** | ![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white) ![SQLAlchemy](https://img.shields.io/badge/SQLAlchemy-D71F00?style=flat-square&logo=sqlalchemy&logoColor=white) ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?style=flat-square&logo=postgresql&logoColor=white) ![PostGIS](https://img.shields.io/badge/PostGIS-336791?style=flat-square) ![Alembic](https://img.shields.io/badge/Alembic-6B7280?style=flat-square) |
+| **AI, 전파 예측** | ![U-Net](https://img.shields.io/badge/U--Net-6B7280?style=flat-square) ![YOLO](https://img.shields.io/badge/YOLO-111F68?style=flat-square&logo=ultralytics&logoColor=white) ![OpenCV](https://img.shields.io/badge/OpenCV-5C3EE8?style=flat-square&logo=opencv&logoColor=white) ![EasyOCR](https://img.shields.io/badge/EasyOCR-6B7280?style=flat-square) ![Sionna RT](https://img.shields.io/badge/Sionna%20RT-76B900?style=flat-square&logo=nvidia&logoColor=white) ![scikit-learn](https://img.shields.io/badge/scikit--learn-F7931E?style=flat-square&logo=scikitlearn&logoColor=white) |
+| **모바일** | ![Kotlin](https://img.shields.io/badge/Kotlin-7F52FF?style=flat-square&logo=kotlin&logoColor=white) ![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white) ![ARCore](https://img.shields.io/badge/ARCore-34A853?style=flat-square) |
+| **인프라** | ![AWS S3](https://img.shields.io/badge/AWS%20S3-569A31?style=flat-square) ![AWS SageMaker](https://img.shields.io/badge/AWS%20SageMaker-01A88D?style=flat-square) ![Docker](https://img.shields.io/badge/Docker-2496ED?style=flat-square&logo=docker&logoColor=white) ![GitHub Actions](https://img.shields.io/badge/GitHub%20Actions-2088FF?style=flat-square&logo=githubactions&logoColor=white) |
 
 <br>
 
