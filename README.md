@@ -1,205 +1,109 @@
-# 📡 Capstone2 Service Deployment Guide
+# 📡 Wi-Fang!
 
-- 🖥️ `frontend`: 사용자 UI + three.js 렌더
-- ⚙️ `backend`: API 오케스트레이션(업로드/DB/AI-RF 호출)
-- 🤖 `capstone2-ai`: GPU 추론 서버(U-Net/YOLO)
-- 📶 `capstone2-rf`(별도 레포 권장): Sionna RT 서버
+**2D 도면과 스마트폰 실측으로 공유기 위치를 추천하는 실내 Wi-Fi 서비스**
 
----
+중앙대학교 소프트웨어학부 캡스톤디자인 · 눈사람 팀 (2026)<br>
+🏆 2026 CAU 공학학술제 소프트웨어대학장상
 
-## 🏗️ 1) 빠른 아키텍처
+<p align="center">
+  <img src="docs/images/main.png" width="90%" alt="도면 위에 공유기를 놓고 예상 신호를 히트맵으로 확인하는 화면">
+</p>
 
-`Frontend ➜ Backend ➜ AI/RF`
+## 왜 만들었나요?
 
-- 프론트는 파일 업로드와 결과 시각화만 담당
-- 백엔드는 업로드 파일 저장 후 AI/RF로 전달
-- AI 서버는 모델 추론만 담당
-- RF 서버는 scene 변환/시뮬레이션만 담당
+스터디카페나 학원에서 Wi-Fi가 안 터질 때, 운영자는 공유기를 더 사야 하는지 옮기기만 하면 되는지 알기 어렵습니다. 전문 설계 도구는 비싸고 전문 지식이 필요해서, 결국 감으로 놓고 안 되면 다시 옮기게 됩니다.
 
----
+Wi-Fang!은 **도면 한 장과 스마트폰만으로** 신호가 약한 곳을 찾고, 공유기를 실제로 옮기기 전에 효과를 비교할 수 있게 합니다.
 
-## 🔑 2) 환경 변수
+## 결과
 
-`web-platform` 루트의 `.env` (예시는 `.env.example`). Alembic은 `backend/migrations/env.py`에서 이 파일을 읽습니다.
+| 지표 | 전 | 후 | 변화 |
+|---|:---:|:---:|:---:|
+| **예측 오차 (MAE)** · 실측 보정 전후 | 18.68 dB | **7.29 dB** | 61% 감소 |
+| **신호 범위** · 현재 배치와 추천 배치 | 50.3% | **72.9%** | +22.6%p |
+| **하위 10% 지점 신호** · 현재 배치와 추천 배치 | -73.3 dBm | **-61.5 dBm** | +11.8 dB |
 
-```env
-POSTGRES_DB=appdb
-POSTGRES_USER=appuser
-POSTGRES_PASSWORD=apppass
-POSTGRES_PORT=5432
+스터디룸 한 층에서 실험한 결과입니다. 예측 오차는 보정에 쓰지 않은 실측 지점에서 비교했고, 추천 배치의 효과는 시뮬레이션으로 계산한 값입니다.
 
-DATABASE_URL=postgresql://appuser:apppass@localhost:5432/appdb
-BACKEND_PORT=8000
-FRONTEND_PORT=5173
-AI_SERVICE_URL=http://localhost:9000
-RF_SERVER_URL=http://localhost:9100
-OPENAI_API_KEY=
+## 사용 흐름
+
+| 1. 공간 편집 | 2. 시뮬레이션 | 3. 실측·보정 | 4. 배치 추천 |
+|:---:|:---:|:---:|:---:|
+| <img src="docs/images/step1-editor.png" width="172" alt="인식된 도면"> | <img src="docs/images/step2-simulation.png" width="172" alt="예상 신호 히트맵"> | <img src="docs/images/step3-measurement.png" width="172" alt="측정 경로와 보정된 신호 지도"> | <img src="docs/images/step4-recommendation.png" width="172" alt="추천된 공유기 위치"> |
+| 도면에서 벽·문·창문을<br>자동 인식하고 직접 수정 | 공유기를 놓고<br>예상 신호를 히트맵으로 확인 | 걸으며 측정한 값으로<br>예측을 보정 | 구역과 공유기 수를 정하면<br>위치를 순위로 추천 |
+
+## 기존 방식과 다른 점
+
+| 기존 방식 | 한계 | Wi-Fang! |
+|---|---|---|
+| 전문 설계 도구 | 비용이 높고 전문 지식이 필요 | 웹과 스마트폰만으로 사용 |
+| 도면 기반 예측 | 실제 환경과 차이 발생 | 실측값으로 예측을 보정 |
+| Wi-Fi 측정 앱 | 현재 상태만 표시 | 옮기거나 추가할 위치까지 추천 |
+
+## 시스템 구조
+
+```mermaid
+flowchart LR
+    Web["웹<br/>React"] --> API["백엔드<br/>FastAPI"]
+    App["측정 앱<br/>Android"] -->|위치 + RSSI| API
+    API --> DB[("PostgreSQL<br/>+ PostGIS")]
+    API --> S3[("AWS S3")]
+    API -->|도면 인식| AI["U-Net · YOLO"]
+    API -->|전파 예측| RF["Sionna RT"]
 ```
 
----
+도면 인식과 전파 예측은 오래 걸리기 때문에 비동기 작업으로 처리합니다. 백엔드가 작업 상태를 주기적으로 확인하고, 끝나면 결과를 저장합니다.
 
-## 🗄️ 3) DB 세팅 (PostgreSQL + PostGIS)
+## 핵심 기술
 
-**전제:** [Docker Desktop](https://www.docker.com/products/docker-desktop/)이 설치되어 있고 **실행 중**이어야 합니다.  
-`docker_engine` 파이프 오류는 데몬이 꺼져 있을 때 납니다.
+### 1. 도면을 계산할 수 있는 공간으로 변환
+도면에는 벽 말고도 치수선, 가구, 글자가 섞여 있어서 선만 찾으면 벽을 잘못 잡습니다. 그래서 여러 결과를 서로 비교해 벽을 골라냅니다.
+- 공개 도면 데이터셋(CubiCasa5K)으로 학습한 **U-Net**이 벽일 확률을, **YOLO**가 문·창문·가구를 찾습니다.
+- 직선 검출 결과가 U-Net의 벽 영역과 겹치는지 확인해 실제 벽을 선별합니다.
+- 도면에 적힌 치수를 **OCR**로 읽어 픽셀을 미터로 바꿉니다.
 
-### 3.1 컨테이너 기동
+### 2. 설치 전 전파 예측
+광선 추적 시뮬레이터 **Sionna RT**로 벽의 투과와 반사, 재질, 공유기 높이, 주파수(2.4/5GHz)를 반영해 신호 지도를 만듭니다.
 
-`web-platform` 루트에서:
+### 3. 실측값으로 예측 보정
+실제 공간은 벽 재질이나 공유기 출력이 가정과 달라서 예측과 차이가 납니다.
+- 실내에서는 GPS가 부정확해, **ARCore**로 추정한 이동 위치에 신호 세기(RSSI)를 기록합니다.
+- 예측값 전체를 선형 변환으로 실측 수준에 맞춘 뒤, 지점마다 남은 오차를 주변으로 보간(IDW·GPR)합니다.
+- 정확도는 **보정에 쓰지 않은 지점**에서만 계산합니다.
 
-```powershell
-docker compose up -d
-docker compose ps
-```
+### 4. 공유기 위치 추천
+모든 후보를 정밀 시뮬레이션하면 너무 오래 걸려서 두 단계로 나눴습니다.
+- 거리와 벽 감쇠만 계산하는 **빠른 모델**로 모든 후보를 채점합니다.
+- 고른 후보를 **Sionna RT**로 정밀 검증합니다.
 
-구성 파일: 루트 `docker-compose.yml` (동일 내용: `docker/docker-compose.yml`).
+점수는 평균 신호보다 전체 신호 범위와 약한 구역 개선에 더 큰 비중을 둡니다. 평균만 보면 공유기 근처만 강한 위치가 높은 점수를 받기 때문입니다.
 
-### 3.2 스키마 적용 (Alembic)
+## 기술 스택
 
-`web-platform/backend`에서:
+| 영역 | 기술 |
+|---|---|
+| 프론트엔드 | React, TypeScript, Vite, TanStack Query, Zustand, Konva, Tailwind CSS |
+| 백엔드 | FastAPI, SQLAlchemy, PostgreSQL + PostGIS, Alembic |
+| AI · 전파 예측 | U-Net, YOLO, OpenCV, EasyOCR, Sionna RT, scikit-learn |
+| 모바일 | Kotlin, Jetpack Compose, ARCore |
+| 인프라 | AWS (S3, SageMaker), Docker, GitHub Actions |
 
-```powershell
-cd backend
-python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
-alembic upgrade head
-alembic current
-```
+## 팀 눈사람
 
-Windows에서 Python 버전이 여러 개면 `alembic`이 다른 인터프리터를 쓸 수 있으니, 아래처럼 **같은 버전으로 고정**하는 것을 권장합니다.
+| 이름 | 담당 |
+|---|---|
+| [강성경](https://github.com/sunggyeong) | AI 모델 학습, 도면 인식 고도화, 실측 보정 설계, 추천 로직 개선, 측정 앱 |
+| [윤수현](https://github.com/Y00nS00Hyun) | 웹 프론트엔드, 예측·추천 결과 시각화, Sionna RT 전파 예측 초기 구현 |
+| [장혜승](https://github.com/1129hs) | 백엔드, 초기 도면 처리·추천 로직, GPR 보정, 웹·모바일 연동 |
 
-```powershell
-py -3.12 -m pip install -r requirements.txt
-py -3.12 -m alembic upgrade head
-py -3.12 -m alembic current
-```
+## 레포지토리
 
-성공 시 `alembic current`에 최신 리비전이 `(head)`로 표시됩니다 (현재 head: `20260509_0002`).
+| 레포 | 내용 |
+|---|---|
+| **wifi_web-platform** (현재) | 웹 프론트엔드, 백엔드 |
+| [wifi-ai_service](https://github.com/capstone2-08-05/wifi-ai_service) | 도면 인식 AI, 전파 예측 서버 |
+| [wifi_mobile](https://github.com/capstone2-08-05/wifi_mobile) | 신호 측정용 Android 앱 |
 
-### 3.3 마이그레이션이 추가된 브랜치를 받았을 때
+## 실행 방법
 
-`migrations/versions/`에 새 파일이 생긴 PR을 pull 받았으면 컨테이너를 다시 만들 필요 없이 마이그레이션만 다시 올리면 됩니다.
-
-```powershell
-cd backend
-.venv\Scripts\activate
-alembic upgrade head
-alembic current
-```
-
-올리지 않으면 새 컬럼/테이블을 쓰는 API에서 `column ... does not exist` 같은 런타임 에러가 납니다. 적용했는지 확신이 없으면 `alembic current`로 head 일치 여부를 확인하세요.
-
-### 3.4 DB 완전 초기화 후 다시 올리기
-
-```powershell
-cd ..
-docker compose down -v
-docker compose up -d
-cd backend
-alembic upgrade head
-```
-
-### 3.5 GUI (DataGrip 등)
-
-호스트 `localhost`, 포트 `POSTGRES_PORT`(기본 5432), DB `appdb`, 사용자/비밀번호는 `.env`의 `POSTGRES_*`와 동일하게 맞춥니다. 스키마는 주로 `public`.
-
----
-
-## 🚀 4) 서비스별 실행
-
-### A. Backend
-
-```powershell
-cd backend
-python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
-alembic upgrade head
-uvicorn main:app --host 0.0.0.0 --port 8000 --reload
-```
-
-핵심 엔드포인트:
-- `POST /upload/floorplan`
-- `POST /experiments/wall/rule-based/{fileId}`
-- `POST /experiments/wall/unet/{fileId}` (AI로 파일 직접 전송)
-- `POST /experiments/objects/yolo/{fileId}` (AI로 파일 직접 전송)
-- `POST /experiments/rf/sionna/smoke`
-- `POST /floors/{floor_id}/measurement-links` (모바일 측정용 QR 토큰 발급)
-- `GET  /measurement-links/{token}/context`
-- `POST /measurement-sessions`
-- `POST /measurement-sessions/{session_id}/points`
-- `POST /measurement-sessions/{session_id}/complete`
-
-### B. Frontend
-
-```powershell
-cd frontend
-npm install
-npm run dev -- --host 0.0.0.0 --port 5173
-```
-
-### C. AI 서비스 (별도 레포/서비스)
-
-```powershell
-cd ..\rf-service\service\ai-inference
-python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
-copy .env.example .env
-uvicorn main:app --host 0.0.0.0 --port 9000 --reload
-```
-
-`rf-service/service/ai-inference/.env` 예시:
-
-```env
-YOLO_MODEL_PATH=/models/yolo.pt
-UNET_CHECKPOINT_PATH=/models/unet.pt
-YOLO_CONF_THRESHOLD=0.25
-YOLO_DEVICE=cuda:0
-```
-
----
-
-## 🤝 5) AI API 계약 (multipart)
-
-AI 서버는 파일 경로가 아니라 **파일 자체**를 받습니다.
-
-- `POST /wall/unet`
-  - form-data: `file_id`, `file`
-- `POST /objects/yolo`
-  - form-data: `file_id`, `file`
-
-이 방식이라 backend와 ai 서버가 다른 머신이어도 경로 문제 없이 동작합니다.
-
----
-
-## 🧪 6) 스모크 테스트
-
-1. Backend health
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/test/smoke_backend.ps1
-```
-
-2. 업로드
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/test/smoke_upload.ps1 -FilePath "C:\path\to\plan.png"
-```
-
-3. AI 직접 테스트
-
-```powershell
-powershell -ExecutionPolicy Bypass -File ..\rf-service\service\ai-inference\scripts\smoke_test.ps1 -ImagePath "C:\path\to\plan.png"
-```
-
----
-
-## 📚 7) 참고 문서
-
-- `docs/EXPERIMENT_SETUP.md`
-- `docs/DB_SETUP.md`
-- `shared/api-contracts/ai-service-contract.json`
-- `shared/api-contracts/rf-service-contract.json`
-
+설치와 실행은 [실행 가이드](docs/SETUP.md)에 정리되어 있습니다.
